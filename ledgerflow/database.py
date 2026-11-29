@@ -157,6 +157,16 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail          TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS payment_profiles (
+    owner_id        INTEGER PRIMARY KEY,
+    network         TEXT NOT NULL DEFAULT 'TRC20',
+    address         TEXT NOT NULL DEFAULT '',
+    photo_file_id   TEXT,
+    footer_note     TEXT NOT NULL DEFAULT '',
+    updated_at      TEXT NOT NULL,
+    FOREIGN KEY(owner_id) REFERENCES accounts(owner_id) ON DELETE CASCADE
+);
 """
 
 

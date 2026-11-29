@@ -9,7 +9,7 @@ from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BusinessConnection, Message, ReplyParameters
 
-from ledgerflow.domain import esc, fmt_money, parse_chat_intent
+from ledgerflow.domain import build_payment_card_html, esc, fmt_money, parse_chat_intent
 from ledgerflow.emojis import BOLT, CASH, DOWN, UP, tg_emoji
 from ledgerflow.repository import LedgerRepository
 from ledgerflow.ui import format_tx_line
@@ -174,5 +174,53 @@ def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, 
             )
             if res.applied:
                 receipts.wake()
+            return
+
+        if intent.kind == "pay":
+            profile = repo.get_payment_profile(owner_id)
+            if not profile or not profile.address.strip():
+                try:
+                    await bot.send_message(
+                        chat_id=owner_id,
+                        text="⚠️ 尚未配置收款地址，请发送 /start →「收款设置」完成配置。",
+                    )
+                except TelegramAPIError:
+                    pass
+                return
+
+            if intent.amount_tenths > 0:
+                due_tenths = intent.amount_tenths
+                due_label = "本次应收"
+            else:
+                c = repo.get_contact(owner_id, chat.id)
+                due_tenths = -c.balance_tenths if (c and c.has_ledger and c.balance_tenths < 0) else 0
+                due_label = "本次待结"
+
+            card_html = build_payment_card_html(
+                address=profile.address,
+                network=profile.network,
+                footer_note=profile.footer_note,
+                due_tenths=due_tenths,
+                due_label=due_label,
+                unit=repo.currency_unit,
+            )
+            try:
+                if profile.photo_file_id:
+                    await bot.send_photo(
+                        chat_id=chat.id,
+                        photo=profile.photo_file_id,
+                        caption=card_html,
+                        parse_mode=ParseMode.HTML,
+                        business_connection_id=link_id,
+                    )
+                else:
+                    await bot.send_message(
+                        chat_id=chat.id,
+                        text=card_html,
+                        parse_mode=ParseMode.HTML,
+                        business_connection_id=link_id,
+                    )
+            except TelegramAPIError as exc:
+                logger.warning("Failed sending payment card to %s: %s", chat.id, exc)
 
     return router

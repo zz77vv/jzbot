@@ -1,6 +1,13 @@
 """Tests for LedgerFlow domain parser, formatting, and HTML receipts."""
 
-from ledgerflow.domain import build_receipt_html, fmt_money, fmt_num, parse_chat_intent
+from ledgerflow.domain import (
+    address_checksum_parts,
+    build_payment_card_html,
+    build_receipt_html,
+    fmt_money,
+    fmt_num,
+    parse_chat_intent,
+)
 
 
 def test_parse_rich_intents():
@@ -32,8 +39,14 @@ def test_parse_rich_intents():
     assert parse_chat_intent("清账").kind == "settle"
 
 
+    assert parse_chat_intent("地址").kind == "pay"
+    assert parse_chat_intent("地址").amount_tenths == 0
+    p_pay = parse_chat_intent("地址 64.5")
+    assert p_pay and p_pay.kind == "pay" and p_pay.amount_tenths == 645
+
+
 def test_parse_rejects_invalid():
-    for bad in [None, "", "   ", "+0", "-0.0", "+1.23", "+10USDT", "+1000000000000000", "hello", "100"]:
+    for bad in [None, "", "   ", "+0", "-0.0", "+1.23", "+10USDT", "+1000000000000000", "hello", "100", "发下地址", "地址 0"]:
         assert parse_chat_intent(bad) is None
 
 
@@ -46,3 +59,26 @@ def test_formatting_and_html_receipt():
     assert "+100 USDT" in html
     assert "换U" in html
     assert "#42" not in html
+
+
+def test_payment_card_formatting():
+    addr = "TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd"
+    head, mid, tail = address_checksum_parts(addr)
+    assert head == "TJE9"
+    assert len(mid) == 4
+    assert tail == "8LQd"
+
+    card_due = build_payment_card_html(
+        address=addr,
+        footer_note="另也支持 @okpay 收款",
+        due_tenths=640,
+        due_label="本次待结",
+    )
+    assert "TRC20地址 点击可复制" in card_due
+    assert f"<blockquote><code>{addr}</code></blockquote>" in card_due
+    assert f"前四位{head} 中间四位 {mid} 尾数四位{tail}" in card_due
+    assert "本次待结：<code>64 USDT</code>" in card_due
+    assert "另也支持 @okpay 收款" in card_due
+
+    card_plain = build_payment_card_html(address=addr)
+    assert "本次待结" not in card_plain

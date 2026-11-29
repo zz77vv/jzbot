@@ -45,6 +45,7 @@ def test_routers_wire_into_dispatcher_and_render_statement(tmp_path: Path):
         assert home_kb.inline_keyboard[0][0].icon_custom_emoji_id == "5416081784641168838"
         assert home_kb.inline_keyboard[0][1].style == "danger"
         assert home_kb.inline_keyboard[0][2].style == "primary"
+        assert any("收款设置" in b.text for row in home_kb.inline_keyboard for b in row)
         assert all("导出" not in b.text and "搜索" not in b.text for row in home_kb.inline_keyboard for b in row)
 
         stripped = strip_button_icons(home_kb)
@@ -55,6 +56,7 @@ def test_routers_wire_into_dispatcher_and_render_statement(tmp_path: Path):
         dt_txt, dt_kb = render_contact_detail_view(c, txs, "lst:all:0")
         assert "<blockquote expandable>" in dt_txt
         assert "#1" in dt_txt
+        assert any("发收款卡" in b.text for row in dt_kb.inline_keyboard for b in row)
         assert all("撤销" not in b.text and "导出" not in b.text and "归档" not in b.text for row in dt_kb.inline_keyboard for b in row)
         assert any(b.copy_text and b.copy_text.text == "20" for row in dt_kb.inline_keyboard for b in row)
 
@@ -134,6 +136,119 @@ async def test_admin_text_input_prompts(tmp_path: Path):
         # Overflow guard in admin_adjust
         with pytest.raises(OverflowError):
             repo.admin_adjust(owner_id=1, chat_id=20, delta_tenths=9_000_000_000_000_000_000, note="overflow")
+    finally:
+        await bot.session.close()
+        repo.close()
+
+
+@pytest.mark.asyncio
+async def test_payment_card_admin_and_business_triggers(tmp_path: Path):
+    repo = LedgerRepository(tmp_path / "lf.db")
+    bot = Bot(token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    bot.session.make_request = AsyncMock(return_value=SimpleNamespace(message_id=99))
+    try:
+        repo.upsert_link("L1", 1, True)
+        # Customer 20 owes 64 USDT (-640 tenths)
+        repo.post_entry(owner_id=1, chat_id=20, tg_msg_id=1, link_id="L1", kind="out", amount_tenths=640)
+
+        receipts = ReceiptDispatcher(repo, bot)
+        announcer = AnnouncementDispatcher(repo, bot)
+        announcer.pick_live_link = AsyncMock(return_value="L1")
+        dp = Dispatcher()
+        dp.include_router(create_business_router(repo, receipts))
+        dp.include_router(create_admin_router(repo, receipts, announcer, tmp_path / "bak"))
+
+        def cb(uid: int, data: str, mid: int) -> Update:
+            return Update.model_validate(
+                {
+                    "update_id": uid,
+                    "callback_query": {
+                        "id": f"cb_{uid}",
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "chat_instance": "ci",
+                        "data": data,
+                        "message": {"message_id": mid, "date": 1700000000, "chat": {"id": 1, "type": "private"}, "text": "x"},
+                    },
+                }
+            )
+
+        def priv_msg(uid: int, mid: int, **extra) -> Update:
+            return Update.model_validate(
+                {
+                    "update_id": uid,
+                    "message": {
+                        "message_id": mid,
+                        "date": 1700000000,
+                        "chat": {"id": 1, "type": "private"},
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        **extra,
+                    },
+                }
+            )
+
+        # Configure address, note, and photo in admin
+        await dp.feed_update(bot, cb(1, "pay:addr", 10))
+        await dp.feed_update(bot, priv_msg(2, 11, text="TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd"))
+        await dp.feed_update(bot, cb(3, "pay:note", 12))
+        await dp.feed_update(bot, priv_msg(4, 13, text="另也支持 @okpay 收款"))
+        await dp.feed_update(bot, cb(5, "pay:photo", 14))
+        await dp.feed_update(
+            bot,
+            priv_msg(6, 15, photo=[{"file_id": "FILE_PHOTO_1", "file_unique_id": "u1", "width": 100, "height": 100}]),
+        )
+        prof = repo.get_payment_profile(1)
+        assert prof and prof.address == "TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd" and prof.photo_file_id == "FILE_PHOTO_1"
+
+        # One-tap send from contact detail sends photo with due 64 USDT
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(bot, cb(7, "pay:send:20", 16))
+        send_calls = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "SendPhoto"]
+        assert len(send_calls) == 1
+        assert send_calls[0].chat_id == 20
+        assert send_calls[0].photo == "FILE_PHOTO_1"
+        assert "64 USDT" in send_calls[0].caption
+
+        # Customer sending "地址" in business chat MUST NOT trigger
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 8,
+                    "business_message": {
+                        "business_connection_id": "L1",
+                        "message_id": 201,
+                        "date": 1700000000,
+                        "chat": {"id": 20, "type": "private"},
+                        "from": {"id": 20, "is_bot": False, "first_name": "Cust"},
+                        "text": "地址",
+                    },
+                }
+            ),
+        )
+        assert not [c for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ in ("SendPhoto", "SendMessage")]
+
+        # Owner sending "地址" in business chat DOES trigger
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 9,
+                    "business_message": {
+                        "business_connection_id": "L1",
+                        "message_id": 202,
+                        "date": 1700000000,
+                        "chat": {"id": 20, "type": "private"},
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "text": "地址",
+                    },
+                }
+            ),
+        )
+        biz_calls = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "SendPhoto"]
+        assert len(biz_calls) == 1
+        assert biz_calls[0].business_connection_id == "L1"
+        assert "64 USDT" in biz_calls[0].caption
     finally:
         await bot.session.close()
         repo.close()

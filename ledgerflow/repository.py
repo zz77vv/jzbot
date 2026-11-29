@@ -152,6 +152,19 @@ class AnnouncementDelivery:
     updated_at: str
 
 
+@dataclass(frozen=True)
+class PaymentProfile:
+    owner_id: int
+    network: str
+    address: str
+    photo_file_id: str | None
+    footer_note: str
+    updated_at: str
+
+
+_UNSET = object()
+
+
 def _parse_tags(raw: str | None) -> list[str]:
     if not raw:
         return []
@@ -1165,3 +1178,81 @@ class LedgerRepository:
         for r in rows:
             out[str(r["status"])] = int(r["cnt"])
         return out
+
+    # ------------------------------------------------------------------
+    # Payment Profiles & Audit Helpers
+    # ------------------------------------------------------------------
+
+    def get_payment_profile(self, owner_id: int) -> PaymentProfile | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM payment_profiles WHERE owner_id = ?", (owner_id,)).fetchone()
+            if not r:
+                return None
+            return PaymentProfile(
+                owner_id=int(r["owner_id"]),
+                network=str(r["network"]),
+                address=str(r["address"]),
+                photo_file_id=r["photo_file_id"],
+                footer_note=str(r["footer_note"]),
+                updated_at=str(r["updated_at"]),
+            )
+
+    def upsert_payment_profile(
+        self,
+        owner_id: int,
+        *,
+        address: str | object = _UNSET,
+        photo_file_id: str | None | object = _UNSET,
+        footer_note: str | object = _UNSET,
+        network: str | object = _UNSET,
+    ) -> PaymentProfile:
+        now = utc_now_iso()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO accounts(owner_id, welcomed, auto_pin, created_at, updated_at)
+                VALUES (?, 0, 1, ?, ?)
+                ON CONFLICT(owner_id) DO UPDATE SET updated_at = excluded.updated_at
+                """,
+                (owner_id, now, now),
+            )
+            cur = conn.execute("SELECT * FROM payment_profiles WHERE owner_id = ?", (owner_id,)).fetchone()
+            cur_net = str(cur["network"]) if cur else "TRC20"
+            cur_addr = str(cur["address"]) if cur else ""
+            cur_photo = cur["photo_file_id"] if cur else None
+            cur_note = str(cur["footer_note"]) if cur else ""
+
+            new_net = cur_net if network is _UNSET else str(network)
+            new_addr = cur_addr if address is _UNSET else str(address)
+            new_photo = cur_photo if photo_file_id is _UNSET else photo_file_id  # type: ignore[assignment]
+            new_note = cur_note if footer_note is _UNSET else str(footer_note)
+
+            conn.execute(
+                """
+                INSERT INTO payment_profiles(owner_id, network, address, photo_file_id, footer_note, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(owner_id) DO UPDATE SET
+                    network = excluded.network,
+                    address = excluded.address,
+                    photo_file_id = excluded.photo_file_id,
+                    footer_note = excluded.footer_note,
+                    updated_at = excluded.updated_at
+                """,
+                (owner_id, new_net, new_addr, new_photo, new_note, now),
+            )
+            return PaymentProfile(
+                owner_id=owner_id,
+                network=new_net,
+                address=new_addr,
+                photo_file_id=new_photo,  # type: ignore[arg-type]
+                footer_note=new_note,
+                updated_at=now,
+            )
+
+    def log_audit(self, owner_id: int, action: str, target_chat_id: int | None, detail: str = "") -> None:
+        now = utc_now_iso()
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+                (owner_id, action, target_chat_id, detail, now),
+            )

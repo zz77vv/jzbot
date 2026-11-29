@@ -23,8 +23,9 @@ MAX_NOTE_LEN = 80
 #   -20.5 结账      -> withdraw 20.5 with note "结账"
 # Requires whitespace or Chinese char before optional note so "+10USDT" or "+1.23" are never misparsed!
 _TX_RE = re.compile(r"^([+-])(\d+)(?:\.(\d)0?)?(?:(?:\s+|(?=[\u4e00-\u9fff]))(.+))?$", re.DOTALL)
+_PAY_RE = re.compile(r"^地址(?:\s+(\d+)(?:\.(\d)0?)?)?$")
 
-IntentKind = Literal["in", "out", "undo", "query", "settle"]
+IntentKind = Literal["in", "out", "undo", "query", "settle", "pay"]
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,16 @@ def parse_chat_intent(text: str | None) -> ParsedIntent | None:
         return ParsedIntent(kind="settle")
     if s in ("撤销", "撤") or low == "-undo":
         return ParsedIntent(kind="undo")
+
+    pm = _PAY_RE.match(s)
+    if pm:
+        p_int, p_frac = pm.groups()
+        if p_int is None:
+            return ParsedIntent(kind="pay", amount_tenths=0)
+        if len(p_int.lstrip("0") or "0") > MAX_INT_DIGITS:
+            return None
+        tenths = int(p_int) * 10 + (int(p_frac) if p_frac is not None else 0)
+        return ParsedIntent(kind="pay", amount_tenths=tenths) if tenths > 0 else None
 
     # Single-line matching for amounts (allow note on first line, trim & cap length)
     m = _TX_RE.match(s)
@@ -159,3 +170,36 @@ def build_receipt_html(
     if kind == "void":
         return f"<blockquote>{tg_emoji(REFRESH)} <b>已撤销上一笔</b>{note_str}\n当前余额　<b><code>{bal_sign}{fmt_money(balance_after, unit)}</code></b></blockquote>"
     return f"<blockquote>{tg_emoji(OK)} <b>账本已结清</b>\n当前余额　<b><code>0 {esc(unit)}</code></b></blockquote>"
+
+
+def address_checksum_parts(address: str) -> tuple[str, str, str]:
+    addr = address.strip()
+    if len(addr) < 12:
+        return (addr[:4], addr, addr[-4:])
+    mid = (len(addr) - 4) // 2
+    return (addr[:4], addr[mid : mid + 4], addr[-4:])
+
+
+def build_payment_card_html(
+    *,
+    address: str,
+    network: str = "TRC20",
+    footer_note: str = "",
+    due_tenths: int = 0,
+    due_label: str = "本次待结",
+    unit: str = "USDT",
+) -> str:
+    addr = address.strip()
+    parts = [
+        f"<b>{esc(network)}地址 点击可复制</b>",
+        f"<blockquote><code>{esc(addr)}</code></blockquote>",
+    ]
+    if len(addr) >= 12:
+        head, mid, tail = address_checksum_parts(addr)
+        parts.append(f"<b>转账请核对前四位{esc(head)} 中间四位 {esc(mid)} 尾数四位{esc(tail)}</b>")
+    if due_tenths > 0:
+        parts.append(f"<b>{esc(due_label)}：<code>{fmt_money(due_tenths, unit)}</code></b>")
+    note = footer_note.strip()
+    if note:
+        parts.append(esc(note))
+    return "\n\n".join(parts)

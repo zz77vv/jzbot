@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
-from ledgerflow.domain import esc, fmt_local_dt, fmt_money
+from ledgerflow.domain import address_checksum_parts, esc, fmt_local_dt, fmt_money
 from ledgerflow.emojis import (
     ANNOUNCE,
     BRONZE,
@@ -41,7 +41,7 @@ from ledgerflow.emojis import (
     UP,
     tg_emoji,
 )
-from ledgerflow.repository import Contact, DashboardStats, FinancialReport, JournalEntry, ReceiptItem
+from ledgerflow.repository import Contact, DashboardStats, FinancialReport, JournalEntry, PaymentProfile, ReceiptItem
 
 
 def _eid(icon: tuple[str, str] | str | None) -> str | None:
@@ -122,6 +122,7 @@ def render_home_view(d: DashboardStats, unit: str = "USDT") -> tuple[str, Inline
             [
                 btn("今日活跃", "lst:today:0", icon=CALENDAR),
                 btn("标签筛选", "tags:menu", icon=TAG),
+                btn_success("收款设置", "pay:menu", icon=CASH),
             ],
             [
                 btn_primary("财务报表", "rep:today", icon=CHART),
@@ -210,6 +211,7 @@ def render_contact_detail_view(
                 btn_danger("结清归零", f"stl_ask:{c.chat_id}", icon=TRASH),
             ],
             [
+                btn_success("发收款卡", f"pay:send:{c.chat_id}", icon=CASH),
                 btn("全部流水", f"hist:{c.chat_id}:0", icon=CHART),
                 btn("定位聊天", f"loc:{c.chat_id}", icon=PIN_LOC),
             ],
@@ -395,3 +397,43 @@ def render_announce_picker_view(tags: list[str]) -> tuple[str, InlineKeyboardMar
         rows.append(row)
     rows.append([btn("返回首页", "home", icon=HOME)])
     return (text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+def render_payment_settings_view(profile: PaymentProfile | None) -> tuple[str, InlineKeyboardMarkup]:
+    addr = profile.address.strip() if profile else ""
+    has_photo = bool(profile and profile.photo_file_id)
+    note = profile.footer_note.strip() if profile else ""
+    network = profile.network if profile else "TRC20"
+
+    if addr:
+        if len(addr) >= 12:
+            head, mid, tail = address_checksum_parts(addr)
+            check_line = f"核对码　　<code>{esc(head)}</code> / <code>{esc(mid)}</code> / <code>{esc(tail)}</code>"
+        else:
+            check_line = "核对码　　<i>地址不足 12 位</i>"
+        addr_block = f"主地址　　<code>{esc(addr)}</code>\n{check_line}"
+    else:
+        addr_block = "主地址　　<i>未设置</i>"
+
+    photo_str = "已上传" if has_photo else "未上传（发送纯文字卡片）"
+    note_str = esc(note) if note else "<i>未设置</i>"
+
+    text = (
+        f"{tg_emoji(CASH)} <b>收款卡片设置</b>（{esc(network)}）\n\n"
+        "<blockquote><b>当前配置</b>\n"
+        f"{addr_block}\n"
+        f"顶部截图　<code>{photo_str}</code>\n"
+        f"底部说明　{note_str}</blockquote>\n\n"
+        "<blockquote><i>在客户私聊发送 <code>地址</code>（仅您自己发才触发），或在客户详情页点「发收款卡」，将自动附带客户当前未结金额。</i></blockquote>"
+    )
+    row2 = [btn("底部补充说明", "pay:note", icon=EDIT)]
+    if has_photo:
+        row2.append(btn("清除截图", "pay:del_photo", icon=TRASH))
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn_primary("设置地址", "pay:addr", icon=EDIT), btn("上传截图", "pay:photo", icon=PIN_MSG)],
+            row2,
+            [btn_success("预览收款卡", "pay:preview", icon=OK), btn("返回首页", "home", icon=HOME)],
+        ]
+    )
+    return (text, kb)

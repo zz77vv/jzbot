@@ -98,5 +98,14 @@ def test_crm_alias_tags_reports_and_csv_export(tmp_path: Path):
             assert b_repo.get_contact(1, 101).balance_tenths == 4500
         finally:
             b_repo.close()
+
+        # Payment profile partial upserts & photo clearing
+        assert repo.get_payment_profile(1) is None
+        p1 = repo.upsert_payment_profile(1, address="TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd")
+        assert p1.address == "TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd" and p1.photo_file_id is None
+        p2 = repo.upsert_payment_profile(1, photo_file_id="PHOTO_123", footer_note="另也支持 @okpay 收款")
+        assert p2.address == "TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd" and p2.photo_file_id == "PHOTO_123"
+        p3 = repo.upsert_payment_profile(1, photo_file_id=None)
+        assert p3.photo_file_id is None and p3.footer_note == "另也支持 @okpay 收款"
     finally:
         repo.close()

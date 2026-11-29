@@ -17,9 +17,9 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from ledgerflow.domain import esc, fmt_money, parse_chat_intent
+from ledgerflow.domain import build_payment_card_html, esc, fmt_money, parse_chat_intent
 from ledgerflow.emojis import ANNOUNCE, NO, OK, TAG, tg_emoji
-from ledgerflow.repository import LedgerRepository
+from ledgerflow.repository import LedgerRepository, PaymentProfile
 from ledgerflow.ui import (
     btn,
     btn_danger,
@@ -30,6 +30,7 @@ from ledgerflow.ui import (
     render_contact_list_view,
     render_history_view,
     render_home_view,
+    render_payment_settings_view,
     render_receipts_view,
     render_report_view,
     render_settings_view,
@@ -57,7 +58,7 @@ class SettleToken:
 
 @dataclass
 class PendingPrompt:
-    kind: str  # "alias" | "tags" | "adjust" | "announce_body"
+    kind: str  # "alias" | "tags" | "adjust" | "announce_body" | "pay_addr" | "pay_photo" | "pay_note"
     target_chat_id: int = 0
     extra: str = ""
 
@@ -153,6 +154,39 @@ def create_admin_router(
         except TelegramAPIError as exc:
             return (False, f"定位失败：{exc}")
 
+    async def send_payment_card(
+        bot: Bot,
+        *,
+        chat_id: int,
+        profile: PaymentProfile,
+        due_tenths: int = 0,
+        due_label: str = "本次待结",
+        business_connection_id: str | None = None,
+    ) -> None:
+        card_html = build_payment_card_html(
+            address=profile.address,
+            network=profile.network,
+            footer_note=profile.footer_note,
+            due_tenths=due_tenths,
+            due_label=due_label,
+            unit=repo.currency_unit,
+        )
+        if profile.photo_file_id:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=profile.photo_file_id,
+                caption=card_html,
+                parse_mode=ParseMode.HTML,
+                business_connection_id=business_connection_id,
+            )
+        else:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=card_html,
+                parse_mode=ParseMode.HTML,
+                business_connection_id=business_connection_id,
+            )
+
     # ------------------------------------------------------------------
     # Handlers
     # ------------------------------------------------------------------
@@ -165,6 +199,22 @@ def create_admin_router(
         prompts.pop(message.from_user.id, None)
         text, kb = render_home(message.from_user.id)
         await send_html(message, text, kb)
+
+    @router.message(F.chat.type == ChatType.PRIVATE, F.photo)
+    async def on_photo_input(message: Message) -> None:
+        if not message.from_user or not message.photo:
+            return
+        owner_id = message.from_user.id
+        if not repo.is_owner(owner_id):
+            return
+        prompt = prompts.get(owner_id)
+        if not prompt or prompt.kind != "pay_photo":
+            return
+        prompts.pop(owner_id, None)
+        file_id = message.photo[-1].file_id
+        profile = repo.upsert_payment_profile(owner_id, photo_file_id=file_id)
+        text, kb = render_payment_settings_view(profile)
+        await send_html(message, f"<i>已保存收款截图</i>\n\n{text}", kb)
 
     @router.message(F.chat.type == ChatType.PRIVATE, F.text)
     async def on_text_input(message: Message) -> None:
@@ -241,6 +291,28 @@ def create_admin_router(
                 inline_keyboard=[[btn_success("确认发送", "ann:confirm", icon=OK), btn_danger("取消", "home", icon=NO)]]
             )
             await send_html(message, preview, kb)
+            return
+
+        if prompt.kind == "pay_addr":
+            if len(raw) < 12 or len(raw) > 128 or any(ch.isspace() for ch in raw):
+                await message.answer("地址格式不正确（需 12~128 位且不能含空格），请重新发送：")
+                return
+            prompts.pop(owner_id, None)
+            profile = repo.upsert_payment_profile(owner_id, address=raw)
+            text, kb = render_payment_settings_view(profile)
+            await send_html(message, f"<i>已更新收款地址</i>\n\n{text}", kb)
+            return
+
+        if prompt.kind == "pay_note":
+            prompts.pop(owner_id, None)
+            val = "" if raw in ("清除", "清空", "-") else raw[:200]
+            profile = repo.upsert_payment_profile(owner_id, footer_note=val)
+            text, kb = render_payment_settings_view(profile)
+            await send_html(message, f"<i>已更新底部说明</i>\n\n{text}", kb)
+            return
+
+        if prompt.kind == "pay_photo":
+            await message.answer("请直接发送一张钱包截图图片（不要以文件形式发送），或点击取消。")
 
     @router.callback_query()
     async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
@@ -540,6 +612,84 @@ def create_admin_router(
                         allow_new=latest.status in ("done", "cancelled"),
                     )
                     await safe_edit(cb, text, kb, answer=False)
+                return
+
+        if act == "pay" and len(parts) >= 2:
+            sub = parts[1]
+            if sub == "menu":
+                prompts.pop(owner_id, None)
+                text, kb = render_payment_settings_view(repo.get_payment_profile(owner_id))
+                await safe_edit(cb, text, kb)
+                return
+            if sub == "addr":
+                prompts[owner_id] = PendingPrompt(kind="pay_addr")
+                await safe_edit(
+                    cb,
+                    "<b>设置收款地址</b>\n\n<blockquote>请直接发送您的 TRC20 主收款地址（系统会自动截取前/中/尾四位核对码）：</blockquote>",
+                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu")]]),
+                )
+                return
+            if sub == "photo":
+                prompts[owner_id] = PendingPrompt(kind="pay_photo")
+                await safe_edit(
+                    cb,
+                    "<b>上传钱包截图</b>\n\n<blockquote>请直接向机器人发送一张钱包地址截图图片：</blockquote>",
+                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu")]]),
+                )
+                return
+            if sub == "note":
+                prompts[owner_id] = PendingPrompt(kind="pay_note")
+                await safe_edit(
+                    cb,
+                    "<b>设置底部补充说明</b>\n\n<blockquote>请发送底部附言（如 <code>另也支持 @okpay 收款</code>；发送 <code>清除</code> 可移除）：</blockquote>",
+                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu")]]),
+                )
+                return
+            if sub == "del_photo":
+                profile = repo.upsert_payment_profile(owner_id, photo_file_id=None)
+                await cb.answer("已清除收款截图")
+                text, kb = render_payment_settings_view(profile)
+                await safe_edit(cb, text, kb, answer=False)
+                return
+            if sub == "preview":
+                profile = repo.get_payment_profile(owner_id)
+                if not profile or not profile.address.strip():
+                    await cb.answer("请先设置收款地址", show_alert=True)
+                    return
+                try:
+                    await send_payment_card(bot, chat_id=owner_id, profile=profile)
+                    await cb.answer("已发送预览卡片")
+                except TelegramAPIError as exc:
+                    await cb.answer(f"预览发送失败：{exc}", show_alert=True)
+                return
+            if sub == "send" and len(parts) == 3:
+                cid = int(parts[2])
+                profile = repo.get_payment_profile(owner_id)
+                if not profile or not profile.address.strip():
+                    await cb.answer("请先在首页「收款设置」中配置收款地址", show_alert=True)
+                    return
+                link_id = await announcer.pick_live_link(owner_id)
+                if not link_id:
+                    await cb.answer("未找到可用的 Business 连接", show_alert=True)
+                    return
+                c = repo.get_contact(owner_id, cid)
+                due_tenths = -c.balance_tenths if (c and c.has_ledger and c.balance_tenths < 0) else 0
+                try:
+                    await send_payment_card(
+                        bot,
+                        chat_id=cid,
+                        profile=profile,
+                        due_tenths=due_tenths,
+                        due_label="本次待结",
+                        business_connection_id=link_id,
+                    )
+                    repo.log_audit(owner_id, "send_payment", cid, f"due={due_tenths}")
+                    await cb.answer("已发送收款卡片")
+                except (TelegramBadRequest, TelegramForbiddenError) as exc:
+                    announcer.invalidate_link(owner_id)
+                    await cb.answer(f"发送失败：{exc}", show_alert=True)
+                except TelegramAPIError as exc:
+                    await cb.answer(f"发送失败：{exc}", show_alert=True)
                 return
 
         await cb.answer("未知操作")
