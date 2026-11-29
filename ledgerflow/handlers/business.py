@@ -10,7 +10,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BusinessConnection, Message, ReplyParameters
 
 from ledgerflow.domain import build_payment_card_html, esc, fmt_money, parse_chat_intent
-from ledgerflow.emojis import BOLT, CASH, DOWN, UP, tg_emoji
+from ledgerflow.emojis import BOLT, CASH, DOWN, INFO, UP, WARN, tg_emoji
 from ledgerflow.repository import LedgerRepository
 from ledgerflow.ui import format_tx_line
 from ledgerflow.workers import ReceiptDispatcher
@@ -62,7 +62,8 @@ def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, 
                         "• <code>-50.5</code> 或 <code>-50.5 结款</code> — 出账\n"
                         "• <code>撤销</code>（或 <code>撤</code>）— 冲正撤销上一笔\n"
                         "• <code>/</code> 或 <code>账单</code> — 查看对账单\n"
-                        "• <code>//</code> 或 <code>清账</code> — 结清归零\n\n"
+                        "• <code>//</code> 或 <code>清账</code> — 结清归零\n"
+                        "• <code>地址</code> — 发送收款卡片（自动带未结金额）\n\n"
                         "私聊本机器人发送 /start 打开财务总控台。"
                     ),
                 )
@@ -156,7 +157,8 @@ def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, 
                 try:
                     await bot.send_message(
                         chat_id=chat.id,
-                        text="ℹ️ 暂无可撤销的有效入账/出账流水。",
+                        text=f"{tg_emoji(INFO)} 暂无可撤销的有效入账/出账流水。",
+                        parse_mode=ParseMode.HTML,
                         business_connection_id=link_id,
                         reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
                     )
@@ -182,7 +184,8 @@ def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, 
                 try:
                     await bot.send_message(
                         chat_id=owner_id,
-                        text="⚠️ 尚未配置收款地址，请发送 /start →「收款设置」完成配置。",
+                        text=f"{tg_emoji(WARN)} 尚未配置收款地址，请发送 /start →「收款设置」完成配置。",
+                        parse_mode=ParseMode.HTML,
                     )
                 except TelegramAPIError:
                     pass

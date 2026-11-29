@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from ledgerflow.emojis import DOWN, OK, REFRESH, UP, tg_emoji
+from ledgerflow.emojis import CASH, CHAT, DIAMOND, DOWN, OK, REFRESH, SHIELD, UP, tg_emoji
 
 # 1 internal unit = 0.1 USDT. Max 15 integer digits safely fits SQLite signed INT64.
 MAX_INT_DIGITS = 15
@@ -191,15 +191,15 @@ def build_payment_card_html(
 ) -> str:
     addr = address.strip()
     parts = [
-        f"<b>{esc(network)}地址 点击可复制</b>",
+        f"{tg_emoji(DIAMOND)} <b>{esc(network)}地址 点击可复制</b>",
         f"<blockquote><code>{esc(addr)}</code></blockquote>",
     ]
     if len(addr) >= 12:
         head, mid, tail = address_checksum_parts(addr)
-        parts.append(f"<b>转账请核对前四位{esc(head)} 中间四位 {esc(mid)} 尾数四位{esc(tail)}</b>")
+        parts.append(f"{tg_emoji(SHIELD)} <b>转账请核对前四位{esc(head)} 中间四位 {esc(mid)} 尾数四位{esc(tail)}</b>")
     if due_tenths > 0:
-        parts.append(f"<b>{esc(due_label)}：<code>{fmt_money(due_tenths, unit)}</code></b>")
+        parts.append(f"{tg_emoji(CASH)} <b>{esc(due_label)}：<code>{fmt_money(due_tenths, unit)}</code></b>")
     note = footer_note.strip()
     if note:
-        parts.append(esc(note))
+        parts.append(f"{tg_emoji(CHAT)} {esc(note)}")
     return "\n\n".join(parts)

@@ -11,7 +11,13 @@ from aiogram.types import Update
 from ledgerflow.handlers.admin import create_admin_router
 from ledgerflow.handlers.business import create_business_router, render_statement_card
 from ledgerflow.repository import LedgerRepository
-from ledgerflow.ui import render_contact_detail_view, render_home_view, render_settings_view, strip_button_icons
+from ledgerflow.ui import (
+    render_contact_detail_view,
+    render_contact_list_view,
+    render_home_view,
+    render_settings_view,
+    strip_button_icons,
+)
 from ledgerflow.workers import AnnouncementDispatcher, ReceiptDispatcher
 
 
@@ -45,8 +51,16 @@ def test_routers_wire_into_dispatcher_and_render_statement(tmp_path: Path):
         assert home_kb.inline_keyboard[0][0].icon_custom_emoji_id == "5416081784641168838"
         assert home_kb.inline_keyboard[0][1].style == "danger"
         assert home_kb.inline_keyboard[0][2].style == "primary"
-        assert any("收款设置" in b.text for row in home_kb.inline_keyboard for b in row)
+        assert home_kb.inline_keyboard[0][2].icon_custom_emoji_id == "5447410659077661506"
+        assert any("收款设置" in b.text and b.icon_custom_emoji_id == "5402186569006210455" for row in home_kb.inline_keyboard for b in row)
         assert all("导出" not in b.text and "搜索" not in b.text for row in home_kb.inline_keyboard for b in row)
+
+        repo.post_entry(owner_id=1, chat_id=21, tg_msg_id=2, link_id="L1", kind="out", amount_tenths=300)
+        items, total, sum_bal = repo.list_contacts(1, "all", limit=10, offset=0)
+        lst_txt, lst_kb = render_contact_list_view(items, total, "all", 0, 10, sum_balance=sum_bal)
+        assert '<tg-emoji emoji-id="5447410659077661506">' in lst_txt
+        assert any(b.icon_custom_emoji_id == "5416081784641168838" for row in lst_kb.inline_keyboard[:-1] for b in row)
+        assert any(b.icon_custom_emoji_id == "5411225014148014586" for row in lst_kb.inline_keyboard[:-1] for b in row)
 
         stripped = strip_button_icons(home_kb)
         assert all(b.icon_custom_emoji_id is None for row in stripped.inline_keyboard for b in row)
@@ -58,7 +72,7 @@ def test_routers_wire_into_dispatcher_and_render_statement(tmp_path: Path):
         assert "#1" in dt_txt
         assert any("发收款卡" in b.text for row in dt_kb.inline_keyboard for b in row)
         assert all("撤销" not in b.text and "导出" not in b.text and "归档" not in b.text for row in dt_kb.inline_keyboard for b in row)
-        assert any(b.copy_text and b.copy_text.text == "20" for row in dt_kb.inline_keyboard for b in row)
+        assert any(b.copy_text and b.copy_text.text == "20" and b.icon_custom_emoji_id == "5271604874419647061" for row in dt_kb.inline_keyboard for b in row)
 
         _, cfg_kb = render_settings_view(repo.get_dashboard(1))
         assert all("归档" not in b.text for row in cfg_kb.inline_keyboard for b in row)

@@ -18,7 +18,7 @@ from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from ledgerflow.domain import build_payment_card_html, esc, fmt_money, parse_chat_intent
-from ledgerflow.emojis import ANNOUNCE, NO, OK, TAG, tg_emoji
+from ledgerflow.emojis import ANNOUNCE, CHAT, CLIP, EDIT, HOME, NO, OK, PAY, TAG, TRASH, WARN, tg_emoji
 from ledgerflow.repository import LedgerRepository, PaymentProfile
 from ledgerflow.ui import (
     btn,
@@ -102,7 +102,7 @@ def create_admin_router(
     def render_contact_card(owner_id: int, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
         c = repo.get_contact(owner_id, chat_id)
         if not c:
-            return ("<b>客户不存在</b>", InlineKeyboardMarkup(inline_keyboard=[[btn("返回首页", "home")]]))
+            return (f"{tg_emoji(WARN)} <b>客户不存在</b>", InlineKeyboardMarkup(inline_keyboard=[[btn("返回首页", "home", icon=HOME)]]))
         recent, _ = repo.get_journal(owner_id, chat_id, limit=3, offset=0)
         back_cb = last_list_cb.get(owner_id, "lst:all:0")
         return render_contact_detail_view(c, recent, back_cb, repo.currency_unit, tz_offset)
@@ -350,7 +350,7 @@ def create_admin_router(
             rows = []
             for i in range(0, len(tags), 2):
                 rows.append([btn(f"#{t}", f"lst:tag:{t}:0", icon=TAG) for t in tags[i : i + 2]])
-            rows.append([btn("返回首页", "home")])
+            rows.append([btn("返回首页", "home", icon=HOME)])
             await safe_edit(cb, f"{tg_emoji(TAG)} <b>按标签筛选客户</b>\n\n<blockquote>选择一个标签查看对应分组：</blockquote>", InlineKeyboardMarkup(inline_keyboard=rows))
             return
 
@@ -374,8 +374,8 @@ def create_admin_router(
             prompts[owner_id] = PendingPrompt(kind="alias", target_chat_id=cid)
             await safe_edit(
                 cb,
-                "<b>设置客户别名</b>\n\n<blockquote>请直接发送自定义别名（发送 <code>清除</code> 可恢复原名）：</blockquote>",
-                InlineKeyboardMarkup(inline_keyboard=[[btn("取消", f"ct:{cid}")]]),
+                f"{tg_emoji(EDIT)} <b>设置客户别名</b>\n\n<blockquote>请直接发送自定义别名（发送 <code>清除</code> 可恢复原名）：</blockquote>",
+                InlineKeyboardMarkup(inline_keyboard=[[btn("取消", f"ct:{cid}", icon=NO)]]),
             )
             return
 
@@ -384,8 +384,8 @@ def create_admin_router(
             prompts[owner_id] = PendingPrompt(kind="tags", target_chat_id=cid)
             await safe_edit(
                 cb,
-                "<b>设置客户标签</b>\n\n<blockquote>发送标签名，多个标签用空格或逗号分隔（如 <code>VIP 重点</code>；发送 <code>清空</code> 移除）：</blockquote>",
-                InlineKeyboardMarkup(inline_keyboard=[[btn("取消", f"ct:{cid}")]]),
+                f"{tg_emoji(TAG)} <b>设置客户标签</b>\n\n<blockquote>发送标签名，多个标签用空格或逗号分隔（如 <code>VIP 重点</code>；发送 <code>清空</code> 移除）：</blockquote>",
+                InlineKeyboardMarkup(inline_keyboard=[[btn("取消", f"ct:{cid}", icon=NO)]]),
             )
             return
 
@@ -394,7 +394,7 @@ def create_admin_router(
             prompts[owner_id] = PendingPrompt(kind="adjust", target_chat_id=cid)
             await safe_edit(
                 cb,
-                "<b>后台调账</b>\n\n<blockquote>点击下方快捷金额，或直接发送调账金额与备注（如 <code>+50 补差</code> / <code>-20 扣费</code>；仅内部记账不发客户回执）：</blockquote>",
+                f"{tg_emoji(EDIT)} <b>后台调账</b>\n\n<blockquote>点击下方快捷金额，或直接发送调账金额与备注（如 <code>+50 补差</code> / <code>-20 扣费</code>；仅内部记账不发客户回执）：</blockquote>",
                 InlineKeyboardMarkup(
                     inline_keyboard=[
                         [
@@ -407,7 +407,7 @@ def create_admin_router(
                             btn_danger("-50", f"qadj:{cid}:-500"),
                             btn_danger("-100", f"qadj:{cid}:-1000"),
                         ],
-                        [btn("取消", f"ct:{cid}")],
+                        [btn("取消", f"ct:{cid}", icon=NO)],
                     ]
                 ),
             )
@@ -450,13 +450,13 @@ def create_admin_router(
             await safe_edit(
                 cb,
                 (
-                    "<b>确认结清归零</b>\n\n"
+                    f"{tg_emoji(WARN)} <b>确认结清归零</b>\n\n"
                     f"<blockquote>客户　<b>{esc(c.label)}</b>\n"
                     f"当前余额　<b><code>{bal_sign}{fmt_money(c.balance_tenths, repo.currency_unit)}</code></b>\n"
                     "<i>仅后台结清留审计记录，不向客户发送回执（5 分钟有效）。</i></blockquote>"
                 ),
                 InlineKeyboardMarkup(
-                    inline_keyboard=[[btn_danger("确认归零", f"stl_do:{tok}"), btn("取消", f"ct:{cid}")]]
+                    inline_keyboard=[[btn_danger("确认归零", f"stl_do:{tok}", icon=TRASH), btn("取消", f"ct:{cid}", icon=NO)]]
                 ),
             )
             return
@@ -575,8 +575,8 @@ def create_admin_router(
                 prompts[owner_id] = PendingPrompt(kind="announce_body", extra=tkey)
                 await safe_edit(
                     cb,
-                    f"<b>输入通知正文</b>\n\n<blockquote>目标范围：<code>{esc(tkey)}</code>\n请直接发送纯文本内容（最多 2000 字符）：</blockquote>",
-                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "home")]]),
+                    f"{tg_emoji(ANNOUNCE)} <b>输入通知正文</b>\n\n<blockquote>目标范围：<code>{esc(tkey)}</code>\n请直接发送纯文本内容（最多 2000 字符）：</blockquote>",
+                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "home", icon=NO)]]),
                 )
                 return
             if sub == "confirm":
@@ -625,24 +625,24 @@ def create_admin_router(
                 prompts[owner_id] = PendingPrompt(kind="pay_addr")
                 await safe_edit(
                     cb,
-                    "<b>设置收款地址</b>\n\n<blockquote>请直接发送您的 TRC20 主收款地址（系统会自动截取前/中/尾四位核对码）：</blockquote>",
-                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu")]]),
+                    f"{tg_emoji(PAY)} <b>设置收款地址</b>\n\n<blockquote>请直接发送您的 TRC20 主收款地址（系统会自动截取前/中/尾四位核对码）：</blockquote>",
+                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu", icon=NO)]]),
                 )
                 return
             if sub == "photo":
                 prompts[owner_id] = PendingPrompt(kind="pay_photo")
                 await safe_edit(
                     cb,
-                    "<b>上传钱包截图</b>\n\n<blockquote>请直接向机器人发送一张钱包地址截图图片：</blockquote>",
-                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu")]]),
+                    f"{tg_emoji(CLIP)} <b>上传钱包截图</b>\n\n<blockquote>请直接向机器人发送一张钱包地址截图图片：</blockquote>",
+                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu", icon=NO)]]),
                 )
                 return
             if sub == "note":
                 prompts[owner_id] = PendingPrompt(kind="pay_note")
                 await safe_edit(
                     cb,
-                    "<b>设置底部补充说明</b>\n\n<blockquote>请发送底部附言（如 <code>另也支持 @okpay 收款</code>；发送 <code>清除</code> 可移除）：</blockquote>",
-                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu")]]),
+                    f"{tg_emoji(CHAT)} <b>设置底部补充说明</b>\n\n<blockquote>请发送底部附言（如 <code>另也支持 @okpay 收款</code>；发送 <code>清除</code> 可移除）：</blockquote>",
+                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu", icon=NO)]]),
                 )
                 return
             if sub == "del_photo":

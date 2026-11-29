@@ -75,6 +75,10 @@ def test_payment_card_formatting():
         due_label="本次待结",
     )
     assert "TRC20地址 点击可复制" in card_due
+    assert '<tg-emoji emoji-id="5427168083074628963">' in card_due
+    assert '<tg-emoji emoji-id="5251203410396458957">' in card_due
+    assert '<tg-emoji emoji-id="5409048419211682843">' in card_due
+    assert '<tg-emoji emoji-id="5443038326535759644">' in card_due
     assert f"<blockquote><code>{addr}</code></blockquote>" in card_due
     assert f"前四位{head} 中间四位 {mid} 尾数四位{tail}" in card_due
     assert "本次待结：<code>64 USDT</code>" in card_due

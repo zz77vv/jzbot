@@ -18,16 +18,22 @@ from ledgerflow.emojis import (
     CALENDAR,
     CASH,
     CHART,
+    CHAT,
+    CLIP,
     DIAMOND,
     DOWN,
     EDIT,
+    EYE,
+    GLOBE,
     GOLD,
     GREEN,
     HOME,
+    LINK,
     MAIL,
     NO,
     OK,
     PAUSE,
+    PAY,
     PIN_LOC,
     PIN_MSG,
     PLAY,
@@ -117,12 +123,12 @@ def render_home_view(d: DashboardStats, unit: str = "USDT") -> tuple[str, Inline
             [
                 btn_success(f"预存 ({d.positive_count})", "lst:positive:0", icon=GREEN),
                 btn_danger(f"未结 ({d.debt_count})", "lst:debt:0", icon=RED),
-                btn_primary(f"全部 ({d.total_contacts})", "lst:all:0", icon=CASH),
+                btn_primary(f"全部 ({d.total_contacts})", "lst:all:0", icon=GLOBE),
             ],
             [
                 btn("今日活跃", "lst:today:0", icon=CALENDAR),
                 btn("标签筛选", "tags:menu", icon=TAG),
-                btn_success("收款设置", "pay:menu", icon=CASH),
+                btn_success("收款设置", "pay:menu", icon=PAY),
             ],
             [
                 btn_primary("财务报表", "rep:today", icon=CHART),
@@ -151,17 +157,28 @@ def render_contact_list_view(
         "today": "今日活跃",
     }
     title = f"标签 #{mode[4:]}" if mode.startswith("tag:") else titles.get(mode, "客户列表")
+    if mode == "positive":
+        title_icon = GREEN
+    elif mode == "debt":
+        title_icon = RED
+    elif mode == "today":
+        title_icon = CALENDAR
+    elif mode.startswith("tag:"):
+        title_icon = TAG
+    else:
+        title_icon = GLOBE
     pages = max(1, (total + page_size - 1) // page_size)
     sum_sign = "+" if sum_balance > 0 else ""
     header = (
-        f"{tg_emoji(CASH)} <b>{esc(title)}</b>  ·  第 <code>{page + 1}/{pages}</code> 页\n"
+        f"{tg_emoji(title_icon)} <b>{esc(title)}</b>  ·  第 <code>{page + 1}/{pages}</code> 页\n"
         f"<blockquote>共 <b>{total}</b> 位客户  ·  余额合计 <b><code>{sum_sign}{fmt_money(sum_balance, unit)}</code></b></blockquote>"
     )
     rows: list[list[InlineKeyboardButton]] = []
     for c in items:
         sign = "+" if c.balance_tenths > 0 else ""
         label = f"{c.label}  ·  {sign}{fmt_money(c.balance_tenths, unit)}"
-        rows.append([btn(label, f"ct:{c.chat_id}")])
+        row_icon = GREEN if c.balance_tenths > 0 else (RED if c.balance_tenths < 0 else None)
+        rows.append([btn(label, f"ct:{c.chat_id}", icon=row_icon)])
     nav: list[InlineKeyboardButton] = []
     if page > 0:
         nav.append(btn("← 上一页", f"lst:{mode}:{page - 1}"))
@@ -183,9 +200,10 @@ def render_contact_detail_view(
     uname = f"@{esc(c.tg_username)}" if c.tg_username else "无"
     tags_str = " ".join(f"<code>#{esc(t)}</code>" for t in c.tags) if c.tags else "未设置"
     bal_sign = "+" if c.balance_tenths > 0 else ""
+    title_icon = GREEN if c.balance_tenths > 0 else (RED if c.balance_tenths < 0 else CASH)
 
     parts = [
-        f"{tg_emoji(CASH)} <b>{esc(c.label)}</b>",
+        f"{tg_emoji(title_icon)} <b>{esc(c.label)}</b>",
         (
             "<blockquote><b>客户档案</b>\n"
             f"TG 名称　{esc(c.tg_display_name)}（{uname}）\n"
@@ -211,14 +229,14 @@ def render_contact_detail_view(
                 btn_danger("结清归零", f"stl_ask:{c.chat_id}", icon=TRASH),
             ],
             [
-                btn_success("发收款卡", f"pay:send:{c.chat_id}", icon=CASH),
+                btn_success("发收款卡", f"pay:send:{c.chat_id}", icon=PAY),
                 btn("全部流水", f"hist:{c.chat_id}:0", icon=CHART),
                 btn("定位聊天", f"loc:{c.chat_id}", icon=PIN_LOC),
             ],
             [
                 btn("设别名", f"alias:{c.chat_id}", icon=EDIT),
                 btn("设标签", f"tagset:{c.chat_id}", icon=TAG),
-                btn_copy("复制 ID", str(c.chat_id)),
+                btn_copy("复制 ID", str(c.chat_id), icon=LINK),
             ],
             [
                 btn("← 返回列表", back_cb),
@@ -419,21 +437,21 @@ def render_payment_settings_view(profile: PaymentProfile | None) -> tuple[str, I
     note_str = esc(note) if note else "<i>未设置</i>"
 
     text = (
-        f"{tg_emoji(CASH)} <b>收款卡片设置</b>（{esc(network)}）\n\n"
+        f"{tg_emoji(PAY)} <b>收款卡片设置</b>（{esc(network)}）\n\n"
         "<blockquote><b>当前配置</b>\n"
         f"{addr_block}\n"
         f"顶部截图　<code>{photo_str}</code>\n"
         f"底部说明　{note_str}</blockquote>\n\n"
         "<blockquote><i>在客户私聊发送 <code>地址</code>（仅您自己发才触发），或在客户详情页点「发收款卡」，将自动附带客户当前未结金额。</i></blockquote>"
     )
-    row2 = [btn("底部补充说明", "pay:note", icon=EDIT)]
+    row2 = [btn("底部补充说明", "pay:note", icon=CHAT)]
     if has_photo:
         row2.append(btn("清除截图", "pay:del_photo", icon=TRASH))
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [btn_primary("设置地址", "pay:addr", icon=EDIT), btn("上传截图", "pay:photo", icon=PIN_MSG)],
+            [btn_primary("设置地址", "pay:addr", icon=EDIT), btn("上传截图", "pay:photo", icon=CLIP)],
             row2,
-            [btn_success("预览收款卡", "pay:preview", icon=OK), btn("返回首页", "home", icon=HOME)],
+            [btn_success("预览收款卡", "pay:preview", icon=EYE), btn("返回首页", "home", icon=HOME)],
         ]
     )
     return (text, kb)
