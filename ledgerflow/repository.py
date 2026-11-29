@@ -820,6 +820,7 @@ class LedgerRepository:
                     COUNT(*) AS cnt
                 FROM journal
                 WHERE owner_id = ? AND created_at >= ? AND voided_by_id IS NULL
+                  AND kind IN ('in', 'out', 'adjust')
                 """,
                 (owner_id, today_utc),
             ).fetchone()
@@ -852,6 +853,7 @@ class LedgerRepository:
                         COUNT(DISTINCT chat_id) AS active_c
                     FROM journal
                     WHERE owner_id = ? AND created_at >= ? AND voided_by_id IS NULL
+                      AND kind IN ('in', 'out', 'adjust')
                     """,
                     (owner_id, since),
                 ).fetchone()
@@ -865,6 +867,7 @@ class LedgerRepository:
                         COUNT(DISTINCT chat_id) AS active_c
                     FROM journal
                     WHERE owner_id = ? AND voided_by_id IS NULL
+                      AND kind IN ('in', 'out', 'adjust')
                     """,
                     (owner_id,),
                 ).fetchone()
@@ -919,8 +922,8 @@ class LedgerRepository:
             params.append(today_utc)
         elif mode.startswith("tag:"):
             tag = mode[4:]
-            where += " AND (',' || tags || ',') LIKE ?"
-            params.append(f"%,{tag},%")
+            where += " AND INSTR(',' || tags || ',', ',' || ? || ',') > 0"
+            params.append(tag)
 
         with self._lock:
             agg = self._conn.execute(
@@ -1029,7 +1032,7 @@ class LedgerRepository:
             where, params = "owner_id = ? AND has_ledger = 1 AND balance_tenths < 0", [owner_id]
         elif target_key.startswith("tag:"):
             tag = target_key[4:]
-            where, params = "owner_id = ? AND has_ledger = 1 AND (',' || tags || ',') LIKE ?", [owner_id, f"%,{tag},%"]
+            where, params = "owner_id = ? AND has_ledger = 1 AND INSTR(',' || tags || ',', ',' || ? || ',') > 0", [owner_id, tag]
         else:
             return []
         with self._lock:

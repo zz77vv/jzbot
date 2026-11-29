@@ -99,14 +99,6 @@ def fmt_num(tenths: int) -> str:
     return f"{sign}{whole:,}.{frac}"
 
 
-def fmt_plain_num(tenths: int) -> str:
-    neg = tenths < 0
-    val = abs(tenths)
-    whole, frac = divmod(val, 10)
-    sign = "-" if neg and val != 0 else ""
-    return f"{sign}{whole}" if frac == 0 else f"{sign}{whole}.{frac}"
-
-
 def fmt_money(tenths: int, unit: str = "USDT") -> str:
     return f"{fmt_num(tenths)} {unit}"
 

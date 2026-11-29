@@ -47,12 +47,14 @@ def test_crm_alias_tags_reports_and_csv_export(tmp_path: Path):
         repo.post_entry(owner_id=1, chat_id=102, tg_msg_id=1, link_id="L1", kind="out", amount_tenths=1200, first_name="Carol")
 
         assert repo.set_alias(1, 101, "大客户老王")
-        assert repo.set_tags(1, 101, ["VIP", "北京"])
-        assert repo.list_owner_tags(1) == ["VIP", "北京"]
+        assert repo.set_tags(1, 101, ["VIP_1", "北京"])
+        assert repo.set_tags(1, 102, ["VIP11"])
+        assert repo.list_owner_tags(1) == ["VIP11", "VIP_1", "北京"]
 
-        # Tag filter & list_contacts aggregation
-        tagged, tcnt, tsum = repo.list_contacts(1, "tag:VIP")
+        # Tag filter & list_contacts aggregation (underscore must not act as SQL LIKE wildcard)
+        tagged, tcnt, tsum = repo.list_contacts(1, "tag:VIP_1")
         assert tcnt == 1 and tagged[0].chat_id == 101 and tsum == 5000
+        assert len(repo.select_announcement_targets(1, "tag:VIP_1")) == 1
 
         # Admin direct adjustment & void adjust restores total_out_tenths
         adj = repo.admin_adjust(owner_id=1, chat_id=101, delta_tenths=-500, note="手动调减")
@@ -83,12 +85,14 @@ def test_crm_alias_tags_reports_and_csv_export(tmp_path: Path):
         # Void that +100 so report totals stay 5000 / 1700
         repo.void_last_entry(owner_id=1, chat_id=101, actor_id=1)
 
-        # Financial report
+        # Financial report (tx_count excludes void/settle entries)
         rep = repo.get_financial_report(1, "today")
         assert rep.total_in == 5000
         assert rep.total_out == 1700
         assert rep.net_flow == 3300
+        assert rep.tx_count == 3
         assert rep.active_contacts == 2
+        assert repo.get_dashboard(1).today_tx_count == 3
 
         # Hot backup
         bak = repo.hot_backup(tmp_path / "bak" / "lf-hot.db")

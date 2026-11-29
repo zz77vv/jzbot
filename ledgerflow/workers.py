@@ -26,6 +26,16 @@ ANNOUNCE_PACE_SECONDS = 1.2
 MAX_RETRY_AFTER = 3
 
 
+def _receipt_retry_delay(attempts: int) -> float:
+    if attempts < len(RECEIPT_BACKOFF):
+        return RECEIPT_BACKOFF[attempts]
+    if attempts < 12:
+        return 300.0
+    if attempts < 20:
+        return 1800.0
+    return 3600.0
+
+
 class ReceiptDispatcher:
     """Delivers queued HTML receipts and optional pins with automatic retry & connection failover."""
 
@@ -97,17 +107,19 @@ class ReceiptDispatcher:
             logger.warning("Receipt #%s rate-limited (%ss)", item.id, delay)
             return False
         except TelegramBadRequest as exc:
-            # Auto-switch to owner's newest active business connection if old link expired
-            for alt_id, enabled in self.repo.list_owner_links(item.owner_id, limit=4):
-                if enabled and alt_id != link_id:
-                    self.repo.switch_receipt_link(item.id, alt_id)
-                    logger.info("Receipt #%s switched to newer business link %s", item.id, alt_id)
-                    break
-            delay = RECEIPT_BACKOFF[min(item.attempts, len(RECEIPT_BACKOFF) - 1)]
+            low = str(exc).lower()
+            if "business" in low or "connection" in low:
+                # Auto-switch to owner's newest active business connection if old link expired
+                for alt_id, enabled in self.repo.list_owner_links(item.owner_id, limit=4):
+                    if enabled and alt_id != link_id:
+                        self.repo.switch_receipt_link(item.id, alt_id)
+                        logger.info("Receipt #%s switched to newer business link %s", item.id, alt_id)
+                        break
+            delay = _receipt_retry_delay(item.attempts)
             self.repo.mark_receipt_retry(item.id, delay, f"BadRequest: {exc}")
             return False
         except (TelegramForbiddenError, TelegramAPIError, Exception) as exc:
-            delay = RECEIPT_BACKOFF[min(item.attempts, len(RECEIPT_BACKOFF) - 1)]
+            delay = _receipt_retry_delay(item.attempts)
             self.repo.mark_receipt_retry(item.id, delay, f"{type(exc).__name__}: {exc}")
             logger.warning("Receipt #%s delivery failed (attempt %s): %s", item.id, item.attempts + 1, exc)
             return False

@@ -9,8 +9,9 @@ from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BusinessConnection, Message, ReplyParameters
 
-from ledgerflow.domain import build_payment_card_html, esc, fmt_money, parse_chat_intent
+from ledgerflow.domain import esc, fmt_money, parse_chat_intent
 from ledgerflow.emojis import BOLT, CASH, DOWN, INFO, UP, WARN, tg_emoji
+from ledgerflow.handlers import send_payment_card
 from ledgerflow.repository import LedgerRepository
 from ledgerflow.ui import format_tx_line
 from ledgerflow.workers import ReceiptDispatcher
@@ -199,30 +200,16 @@ def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, 
                 due_tenths = -c.balance_tenths if (c and c.has_ledger and c.balance_tenths < 0) else 0
                 due_label = "本次待结"
 
-            card_html = build_payment_card_html(
-                address=profile.address,
-                network=profile.network,
-                footer_note=profile.footer_note,
-                due_tenths=due_tenths,
-                due_label=due_label,
-                unit=repo.currency_unit,
-            )
             try:
-                if profile.photo_file_id:
-                    await bot.send_photo(
-                        chat_id=chat.id,
-                        photo=profile.photo_file_id,
-                        caption=card_html,
-                        parse_mode=ParseMode.HTML,
-                        business_connection_id=link_id,
-                    )
-                else:
-                    await bot.send_message(
-                        chat_id=chat.id,
-                        text=card_html,
-                        parse_mode=ParseMode.HTML,
-                        business_connection_id=link_id,
-                    )
+                await send_payment_card(
+                    bot,
+                    chat_id=chat.id,
+                    profile=profile,
+                    unit=repo.currency_unit,
+                    due_tenths=due_tenths,
+                    due_label=due_label,
+                    business_connection_id=link_id,
+                )
             except TelegramAPIError as exc:
                 logger.warning("Failed sending payment card to %s: %s", chat.id, exc)
 

@@ -17,9 +17,10 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from ledgerflow.domain import build_payment_card_html, esc, fmt_money, parse_chat_intent
+from ledgerflow.domain import esc, fmt_money, parse_chat_intent
 from ledgerflow.emojis import ANNOUNCE, CHAT, CLIP, EDIT, HOME, NO, OK, PAY, TAG, TRASH, WARN, tg_emoji
-from ledgerflow.repository import LedgerRepository, PaymentProfile
+from ledgerflow.handlers import send_payment_card
+from ledgerflow.repository import LedgerRepository
 from ledgerflow.ui import (
     btn,
     btn_danger,
@@ -74,6 +75,20 @@ class AnnounceDraft:
 
 def _utf16_len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
+
+
+def _format_target_desc(target_key: str) -> str:
+    labels = {
+        "all": "全部有账本客户",
+        "positive": "预存客户（余额 > 0）",
+        "non_negative": "非负余额客户（含零）",
+        "debt": "未结客户（余额 < 0）",
+    }
+    if target_key in labels:
+        return labels[target_key]
+    if target_key.startswith("tag:"):
+        return f"标签 #{target_key[4:]}"
+    return target_key
 
 
 def create_admin_router(
@@ -153,39 +168,6 @@ def create_admin_router(
             return (False, f"定位失败：{exc}")
         except TelegramAPIError as exc:
             return (False, f"定位失败：{exc}")
-
-    async def send_payment_card(
-        bot: Bot,
-        *,
-        chat_id: int,
-        profile: PaymentProfile,
-        due_tenths: int = 0,
-        due_label: str = "本次待结",
-        business_connection_id: str | None = None,
-    ) -> None:
-        card_html = build_payment_card_html(
-            address=profile.address,
-            network=profile.network,
-            footer_note=profile.footer_note,
-            due_tenths=due_tenths,
-            due_label=due_label,
-            unit=repo.currency_unit,
-        )
-        if profile.photo_file_id:
-            await bot.send_photo(
-                chat_id=chat_id,
-                photo=profile.photo_file_id,
-                caption=card_html,
-                parse_mode=ParseMode.HTML,
-                business_connection_id=business_connection_id,
-            )
-        else:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=card_html,
-                parse_mode=ParseMode.HTML,
-                business_connection_id=business_connection_id,
-            )
 
     # ------------------------------------------------------------------
     # Handlers
@@ -274,7 +256,7 @@ def create_admin_router(
                 return
             draft = AnnounceDraft(
                 target_key=prompt.extra,
-                target_label=prompt.extra,
+                target_label=_format_target_desc(prompt.extra),
                 body_text=message.text,
                 chat_ids=[c.chat_id for c in targets],
                 created_at=time.monotonic(),
@@ -326,9 +308,9 @@ def create_admin_router(
 
         parts = cb.data.split(":")
         act = parts[0]
+        prompts.pop(owner_id, None)
 
         if act == "home":
-            prompts.pop(owner_id, None)
             text, kb = render_home(owner_id)
             await safe_edit(cb, text, kb)
             return
@@ -355,7 +337,6 @@ def create_admin_router(
             return
 
         if act == "ct" and len(parts) == 2:
-            prompts.pop(owner_id, None)
             text, kb = render_contact_card(owner_id, int(parts[1]))
             await safe_edit(cb, text, kb)
             return
@@ -419,8 +400,11 @@ def create_admin_router(
             if delta == 0:
                 await cb.answer("无效金额", show_alert=True)
                 return
-            prompts.pop(owner_id, None)
-            res = repo.admin_adjust(owner_id=owner_id, chat_id=cid, delta_tenths=delta, note="后台快捷调账")
+            try:
+                res = repo.admin_adjust(owner_id=owner_id, chat_id=cid, delta_tenths=delta, note="后台快捷调账")
+            except OverflowError:
+                await cb.answer("金额超出安全范围", show_alert=True)
+                return
             if not res.applied:
                 await cb.answer("客户不存在", show_alert=True)
                 return
@@ -575,7 +559,7 @@ def create_admin_router(
                 prompts[owner_id] = PendingPrompt(kind="announce_body", extra=tkey)
                 await safe_edit(
                     cb,
-                    f"{tg_emoji(ANNOUNCE)} <b>输入通知正文</b>\n\n<blockquote>目标范围：<code>{esc(tkey)}</code>\n请直接发送纯文本内容（最多 2000 字符）：</blockquote>",
+                    f"{tg_emoji(ANNOUNCE)} <b>输入通知正文</b>\n\n<blockquote>目标范围：<code>{esc(_format_target_desc(tkey))}</code>\n请直接发送纯文本内容（最多 2000 字符）：</blockquote>",
                     InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "home", icon=NO)]]),
                 )
                 return
@@ -617,7 +601,6 @@ def create_admin_router(
         if act == "pay" and len(parts) >= 2:
             sub = parts[1]
             if sub == "menu":
-                prompts.pop(owner_id, None)
                 text, kb = render_payment_settings_view(repo.get_payment_profile(owner_id))
                 await safe_edit(cb, text, kb)
                 return
@@ -657,7 +640,7 @@ def create_admin_router(
                     await cb.answer("请先设置收款地址", show_alert=True)
                     return
                 try:
-                    await send_payment_card(bot, chat_id=owner_id, profile=profile)
+                    await send_payment_card(bot, chat_id=owner_id, profile=profile, unit=repo.currency_unit)
                     await cb.answer("已发送预览卡片")
                 except TelegramAPIError as exc:
                     await cb.answer(f"预览发送失败：{exc}", show_alert=True)
@@ -679,6 +662,7 @@ def create_admin_router(
                         bot,
                         chat_id=cid,
                         profile=profile,
+                        unit=repo.currency_unit,
                         due_tenths=due_tenths,
                         due_label="本次待结",
                         business_connection_id=link_id,

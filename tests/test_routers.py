@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendPhoto
 from aiogram.types import Update
 
 from ledgerflow.handlers.admin import create_admin_router
@@ -263,6 +265,22 @@ async def test_payment_card_admin_and_business_triggers(tmp_path: Path):
         assert len(biz_calls) == 1
         assert biz_calls[0].business_connection_id == "L1"
         assert "64 USDT" in biz_calls[0].caption
+
+        # Switching to another menu clears pending pay:addr prompt
+        await dp.feed_update(bot, cb(10, "pay:addr", 17))
+        await dp.feed_update(bot, cb(11, "rep:today", 18))
+        await dp.feed_update(bot, priv_msg(12, 19, text="TNEW11111111111111111111111111111"))
+        assert repo.get_payment_profile(1).address == "TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd"
+
+        # Photo TelegramBadRequest falls back to SendMessage text payment card
+        bot.session.make_request.reset_mock()
+        bad_photo = TelegramBadRequest(method=SendPhoto(chat_id=20, photo="FILE_PHOTO_1"), message="Bad Request: wrong file identifier")
+        bot.session.make_request.side_effect = [bad_photo, SimpleNamespace(message_id=101), True]
+        await dp.feed_update(bot, cb(13, "pay:send:20", 20))
+        fallback_calls = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "SendMessage"]
+        assert len(fallback_calls) == 1
+        assert fallback_calls[0].chat_id == 20
+        assert "TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd" in fallback_calls[0].text
     finally:
         await bot.session.close()
         repo.close()
