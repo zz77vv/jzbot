@@ -57,7 +57,7 @@ def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, 
                     chat_id=event.user.id,
                     parse_mode=ParseMode.HTML,
                     text=(
-                        f"{tg_emoji(BOLT)} <b>记账助手已就绪</b>\n\n"
+                        f"{tg_emoji(BOLT)} <b>云雀记账机器人已就绪</b>\n\n"
                         "在任意客户私聊中直接发送：\n"
                         "• <code>+100</code> 或 <code>+100 换U</code> — 入账（支持备注）\n"
                         "• <code>-50.5</code> 或 <code>-50.5 结款</code> — 出账\n"
