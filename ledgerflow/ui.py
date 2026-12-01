@@ -317,30 +317,29 @@ def render_report_view(rep: FinancialReport, unit: str = "USDT") -> tuple[str, I
     return ("\n\n".join(blocks), kb)
 
 
-def render_settings_view(d: DashboardStats) -> tuple[str, InlineKeyboardMarkup]:
+def render_settings_view(d: DashboardStats, *, is_admin: bool = True) -> tuple[str, InlineKeyboardMarkup]:
     text = (
         f"{tg_emoji(SETTINGS)} <b>系统维护与设置</b>\n\n"
         "<blockquote><b>运行状态</b>\n"
         f"待发回执数　<code>{d.pending_receipts}</code> 条\n"
         f"回执自动置顶　<code>{'已开启' if d.auto_pin else '已关闭'}</code></blockquote>"
     )
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [btn_primary(f"自动置顶：{'开' if d.auto_pin else '关'}（点击切换）", "cfg:pin", icon=PIN_MSG)],
-            [
-                btn(f"待发回执 ({d.pending_receipts})", "rcpt:0", icon=MAIL),
-                btn("立即重试回执", "rcpt_retry", icon=REFRESH),
-            ],
+    rows = [
+        [btn_primary(f"自动置顶：{'开' if d.auto_pin else '关'}（点击切换）", "cfg:pin", icon=PIN_MSG)],
+        [
+            btn(f"待发回执 ({d.pending_receipts})", "rcpt:0", icon=MAIL),
+            btn("立即重试回执", "rcpt_retry", icon=REFRESH),
+        ],
+    ]
+    if is_admin:
+        rows.append(
             [
                 btn_success("立即热备份账本", "cfg:backup", icon=SHIELD),
                 btn("账本健康体检", "cfg:health", icon=OK),
-            ],
-            [
-                btn("返回首页", "home", icon=HOME),
-            ],
-        ]
-    )
-    return (text, kb)
+            ]
+        )
+    rows.append([btn("返回首页", "home", icon=HOME)])
+    return (text, InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 def render_receipts_view(

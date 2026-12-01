@@ -44,7 +44,10 @@ logger = logging.getLogger(__name__)
 PAGE_SIZE = 10
 CONFIRM_TTL = 300.0
 PROMPT_TTL = 300.0
-MAX_TOKENS = 16
+MAX_TOKENS = 256
+MAX_TOKENS_PER_OWNER = 4
+MAX_STATE_ENTRIES = 1000
+BACKUP_COOLDOWN = 60.0
 MAX_ANNOUNCE_UTF16 = 2000
 MAX_ANNOUNCE_TARGETS = 1000
 
@@ -99,17 +102,36 @@ def create_admin_router(
     announcer: AnnouncementDispatcher,
     backup_dir: Path,
     tz_offset: int = 8,
+    admin_ids: frozenset[int] = frozenset(),
 ) -> Router:
     router = Router(name="admin")
-    prompts: dict[int, PendingPrompt] = {}
-    last_list_cb: dict[int, str] = {}
+    prompts: OrderedDict[int, PendingPrompt] = OrderedDict()
+    last_list_cb: OrderedDict[int, str] = OrderedDict()
     settle_tokens: OrderedDict[str, SettleToken] = OrderedDict()
-    ann_drafts: dict[int, AnnounceDraft] = {}
+    ann_drafts: OrderedDict[int, AnnounceDraft] = OrderedDict()
+    last_backup_at = 0.0
 
-    def prune_tokens() -> None:
+    def is_sys_admin(owner_id: int) -> bool:
+        return not admin_ids or owner_id in admin_ids
+
+    def prune_state() -> None:
+        now = time.monotonic()
+        for k in [k for k, v in prompts.items() if now - v.created_at > PROMPT_TTL]:
+            prompts.pop(k, None)
+        for k in [k for k, v in ann_drafts.items() if now - v.created_at > CONFIRM_TTL]:
+            ann_drafts.pop(k, None)
+        for d in (prompts, last_list_cb, ann_drafts):
+            while len(d) > MAX_STATE_ENTRIES:
+                d.popitem(last=False)
+
+    def prune_tokens(owner_id: int | None = None) -> None:
         now = time.monotonic()
         for k in [k for k, v in settle_tokens.items() if now - v.created_at > CONFIRM_TTL]:
             settle_tokens.pop(k, None)
+        if owner_id is not None:
+            owner_keys = [k for k, v in settle_tokens.items() if v.owner_id == owner_id]
+            for k in owner_keys[: max(0, len(owner_keys) - (MAX_TOKENS_PER_OWNER - 1))]:
+                settle_tokens.pop(k, None)
         while len(settle_tokens) > MAX_TOKENS:
             settle_tokens.popitem(last=False)
 
@@ -272,6 +294,7 @@ def create_admin_router(
                 chat_ids=[c.chat_id for c in targets],
                 created_at=time.monotonic(),
             )
+            prune_state()
             ann_drafts[owner_id] = draft
             top5 = "、".join(esc(c.label) for c in targets[:5])
             preview = (
@@ -307,50 +330,33 @@ def create_admin_router(
         if prompt.kind == "pay_photo":
             await message.answer("请直接发送一张钱包截图图片（不要以文件形式发送），或点击取消。")
 
-    @router.callback_query()
-    async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
-        if not cb.from_user or not cb.data or not cb.message or cb.message.chat.type != ChatType.PRIVATE:
-            await cb.answer("无权操作", show_alert=True)
-            return
-        owner_id = cb.from_user.id
-        if not repo.is_owner(owner_id):
-            await cb.answer("无权操作", show_alert=True)
-            return
-
-        parts = cb.data.split(":")
-        act = parts[0]
-        prompts.pop(owner_id, None)
-
-        if act == "home":
-            text, kb = render_home(owner_id)
-            await safe_edit(cb, text, kb)
-            return
-
+    async def handle_contact_cb(cb: CallbackQuery, bot: Bot, owner_id: int, act: str, parts: list[str]) -> bool:
         if act == "lst" and len(parts) >= 3:
             page = max(0, int(parts[-1]))
             mode = ":".join(parts[1:-1])
+            prune_state()
             last_list_cb[owner_id] = f"lst:{mode}:{page}"
             items, total, sum_bal = repo.list_contacts(owner_id, mode, limit=PAGE_SIZE, offset=page * PAGE_SIZE, tz_offset_hours=tz_offset)
             text, kb = render_contact_list_view(items, total, mode, page, PAGE_SIZE, repo.currency_unit, sum_bal)
             await safe_edit(cb, text, kb)
-            return
+            return True
 
         if act == "tags":
             tags = [t for t in repo.list_owner_tags(owner_id) if len(f"lst:tag:{t}:0".encode("utf-8")) <= 64]
             if not tags:
                 await cb.answer("尚未设置任何客户标签，请先进入客户详情页添加。", show_alert=True)
-                return
+                return True
             rows = []
             for i in range(0, len(tags), 2):
                 rows.append([btn(f"#{t}", f"lst:tag:{t}:0", icon=TAG) for t in tags[i : i + 2]])
             rows.append([btn("返回首页", "home", icon=HOME)])
             await safe_edit(cb, f"{tg_emoji(TAG)} <b>按标签筛选客户</b>\n\n<blockquote>选择一个标签查看对应分组：</blockquote>", InlineKeyboardMarkup(inline_keyboard=rows))
-            return
+            return True
 
         if act == "ct" and len(parts) == 2:
             text, kb = render_contact_card(owner_id, int(parts[1]))
             await safe_edit(cb, text, kb)
-            return
+            return True
 
         if act == "hist" and len(parts) == 3:
             cid = int(parts[1])
@@ -359,30 +365,33 @@ def create_admin_router(
             txs, total = repo.get_journal(owner_id, cid, limit=PAGE_SIZE, offset=page * PAGE_SIZE)
             text, kb = render_history_view(c, cid, txs, total, page, PAGE_SIZE, repo.currency_unit, tz_offset)
             await safe_edit(cb, text, kb)
-            return
+            return True
 
         if act == "alias" and len(parts) == 2:
             cid = int(parts[1])
+            prune_state()
             prompts[owner_id] = PendingPrompt(kind="alias", target_chat_id=cid)
             await safe_edit(
                 cb,
                 f"{tg_emoji(EDIT)} <b>设置客户别名</b>\n\n<blockquote>请直接发送自定义别名（发送 <code>清除</code> 可恢复原名）：</blockquote>",
                 InlineKeyboardMarkup(inline_keyboard=[[btn("取消", f"ct:{cid}", icon=NO)]]),
             )
-            return
+            return True
 
         if act == "tagset" and len(parts) == 2:
             cid = int(parts[1])
+            prune_state()
             prompts[owner_id] = PendingPrompt(kind="tags", target_chat_id=cid)
             await safe_edit(
                 cb,
                 f"{tg_emoji(TAG)} <b>设置客户标签</b>\n\n<blockquote>发送标签名，多个标签用空格或逗号分隔（如 <code>VIP 重点</code>；发送 <code>清空</code> 移除）：</blockquote>",
                 InlineKeyboardMarkup(inline_keyboard=[[btn("取消", f"ct:{cid}", icon=NO)]]),
             )
-            return
+            return True
 
         if act == "adj" and len(parts) == 2:
             cid = int(parts[1])
+            prune_state()
             prompts[owner_id] = PendingPrompt(kind="adjust", target_chat_id=cid)
             await safe_edit(
                 cb,
@@ -403,42 +412,42 @@ def create_admin_router(
                     ]
                 ),
             )
-            return
+            return True
 
         if act == "qadj" and len(parts) == 3:
             cid = int(parts[1])
             delta = int(parts[2])
             if delta == 0:
                 await cb.answer("无效金额", show_alert=True)
-                return
+                return True
             try:
                 res = repo.admin_adjust(owner_id=owner_id, chat_id=cid, delta_tenths=delta, note="后台快捷调账")
             except OverflowError:
                 await cb.answer("金额超出安全范围", show_alert=True)
-                return
+                return True
             if not res.applied:
                 await cb.answer("客户不存在", show_alert=True)
-                return
+                return True
             await cb.answer(f"已调账 {'+' if delta > 0 else ''}{fmt_money(delta, repo.currency_unit)}")
             text, kb = render_contact_card(owner_id, cid)
             await safe_edit(cb, text, kb, answer=False)
-            return
+            return True
 
         if act == "loc" and len(parts) == 2:
             ok, msg = await locate_contact(bot, owner_id, int(parts[1]))
             await cb.answer(msg, show_alert=not ok)
-            return
+            return True
 
         if act == "stl_ask" and len(parts) == 2:
             cid = int(parts[1])
             c = repo.get_contact(owner_id, cid)
             if not c or not c.has_ledger:
                 await cb.answer("账本不存在", show_alert=True)
-                return
+                return True
             if c.balance_tenths == 0:
                 await cb.answer("当前余额已为 0", show_alert=True)
-                return
-            prune_tokens()
+                return True
+            prune_tokens(owner_id)
             tok = secrets.token_hex(6)
             settle_tokens[tok] = SettleToken(owner_id, cid, c.balance_tenths, c.tx_count, time.monotonic())
             bal_sign = "+" if c.balance_tenths > 0 else ""
@@ -454,14 +463,14 @@ def create_admin_router(
                     inline_keyboard=[[btn_danger("确认归零", f"stl_do:{tok}", icon=TRASH), btn("取消", f"ct:{cid}", icon=NO)]]
                 ),
             )
-            return
+            return True
 
         if act == "stl_do" and len(parts) == 2:
             prune_tokens()
             item = settle_tokens.pop(parts[1], None)
             if not item or item.owner_id != owner_id:
                 await cb.answer("确认已过期或无效", show_alert=True)
-                return
+                return True
             res = repo.settle_balance(
                 owner_id=owner_id,
                 chat_id=item.chat_id,
@@ -477,59 +486,74 @@ def create_admin_router(
                 await cb.answer("余额已为 0", show_alert=True)
             text, kb = render_contact_card(owner_id, item.chat_id)
             await safe_edit(cb, text, kb, answer=False)
-            return
+            return True
 
+        return False
+
+    async def handle_settings_cb(cb: CallbackQuery, owner_id: int, act: str, parts: list[str]) -> bool:
+        nonlocal last_backup_at
         if act == "rep" and len(parts) == 2 and parts[1] in ("today", "week", "month", "all"):
             rep = repo.get_financial_report(owner_id, parts[1], tz_offset)  # type: ignore[arg-type]
             text, kb = render_report_view(rep, repo.currency_unit)
             await safe_edit(cb, text, kb)
-            return
+            return True
 
         if act == "cfg" and len(parts) == 2:
             sub = parts[1]
             if sub == "menu":
-                text, kb = render_settings_view(repo.get_dashboard(owner_id, tz_offset))
+                text, kb = render_settings_view(repo.get_dashboard(owner_id, tz_offset), is_admin=is_sys_admin(owner_id))
                 await safe_edit(cb, text, kb)
-                return
+                return True
             if sub == "pin":
                 val = repo.toggle_auto_pin(owner_id)
                 await cb.answer(f"自动置顶已{'开启' if val else '关闭'}")
-                text, kb = render_settings_view(repo.get_dashboard(owner_id, tz_offset))
+                text, kb = render_settings_view(repo.get_dashboard(owner_id, tz_offset), is_admin=is_sys_admin(owner_id))
                 await safe_edit(cb, text, kb, answer=False)
-                return
+                return True
             if sub == "health":
+                if not is_sys_admin(owner_id):
+                    await cb.answer("无权执行系统维护操作", show_alert=True)
+                    return True
                 ok, fk = await asyncio.to_thread(repo.health_check)
                 msg = "数据库体检通过（quick_check=ok，外键错误=0）" if (ok and fk == 0) else f"体检异常（ok={ok}, fk={fk}）"
                 await cb.answer(msg, show_alert=True)
-                return
+                return True
             if sub == "backup":
+                if not is_sys_admin(owner_id):
+                    await cb.answer("无权执行系统维护操作", show_alert=True)
+                    return True
+                now_mono = time.monotonic()
+                if now_mono - last_backup_at < BACKUP_COOLDOWN:
+                    await cb.answer("热备份冷却中，请稍后再试", show_alert=True)
+                    return True
                 ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                 dest = backup_dir / f"jzbot-hot-{ts}.db"
                 try:
                     await asyncio.to_thread(repo.hot_backup, dest)
+                    last_backup_at = time.monotonic()
                     for old in sorted(backup_dir.glob("jzbot-hot-*.db"))[:-10]:
                         old.unlink(missing_ok=True)
                     await cb.answer(f"热备份完成：{dest.name}", show_alert=True)
                 except Exception as exc:
                     logger.exception("Hot backup failed")
                     await cb.answer(f"备份失败：{exc}", show_alert=True)
-                return
+                return True
 
         if act == "rcpt" and len(parts) == 2:
             page = max(0, int(parts[1]))
             items, total = repo.list_pending_receipts(owner_id, limit=PAGE_SIZE, offset=page * PAGE_SIZE)
             text, kb = render_receipts_view(items, total, page, PAGE_SIZE)
             await safe_edit(cb, text, kb)
-            return
+            return True
 
         if act == "rcpt_retry":
             cnt = repo.retry_pending_receipts(owner_id)
             if cnt:
                 receipts.wake()
             await cb.answer(f"已触发立即重试（{cnt} 条）" if cnt else "当前无待发回执")
-            text, kb = render_settings_view(repo.get_dashboard(owner_id, tz_offset))
+            text, kb = render_settings_view(repo.get_dashboard(owner_id, tz_offset), is_admin=is_sys_admin(owner_id))
             await safe_edit(cb, text, kb, answer=False)
-            return
+            return True
 
         if act == "rcpt_del" and len(parts) == 3:
             rid = int(parts[1])
@@ -542,151 +566,188 @@ def create_admin_router(
                 items, total = repo.list_pending_receipts(owner_id, limit=PAGE_SIZE, offset=page * PAGE_SIZE)
             text, kb = render_receipts_view(items, total, page, PAGE_SIZE)
             await safe_edit(cb, text, kb, answer=False)
+            return True
+
+        return False
+
+    async def handle_announce_cb(cb: CallbackQuery, owner_id: int, parts: list[str]) -> bool:
+        sub = parts[1]
+        if sub == "menu":
+            latest = repo.get_latest_announcement(owner_id)
+            if latest:
+                text, kb = render_announce_status_view(
+                    latest.id,
+                    latest.status,
+                    latest.target_desc,
+                    repo.get_announcement_counts(latest.id),
+                    allow_new=latest.status in ("done", "cancelled"),
+                )
+                await safe_edit(cb, text, kb)
+                return True
+            text, kb = render_announce_picker_view(repo.list_owner_tags(owner_id))
+            await safe_edit(cb, text, kb)
+            return True
+        if sub == "new":
+            text, kb = render_announce_picker_view(repo.list_owner_tags(owner_id))
+            await safe_edit(cb, text, kb)
+            return True
+        if sub == "pick" and len(parts) >= 3:
+            tkey = ":".join(parts[2:])
+            prune_state()
+            prompts[owner_id] = PendingPrompt(kind="announce_body", extra=tkey)
+            await safe_edit(
+                cb,
+                f"{tg_emoji(ANNOUNCE)} <b>输入通知正文</b>\n\n<blockquote>目标范围：<code>{esc(_format_target_desc(tkey))}</code>\n请直接发送纯文本内容（最多 2000 字符）：</blockquote>",
+                InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "home", icon=NO)]]),
+            )
+            return True
+        if sub == "confirm":
+            draft = ann_drafts.get(owner_id)
+            if not draft or (time.monotonic() - draft.created_at > CONFIRM_TTL):
+                await cb.answer("预览已过期，请重新发起", show_alert=True)
+                return True
+            try:
+                ann_id = repo.create_announcement(owner_id, draft.target_label, draft.body_text, draft.chat_ids)
+            except RuntimeError:
+                await cb.answer("已有进行中的通知任务", show_alert=True)
+                return True
+            ann_drafts.pop(owner_id, None)
+            announcer.wake()
+            await cb.answer("通知已启动")
+            text, kb = render_announce_status_view(ann_id, "running", draft.target_label, repo.get_announcement_counts(ann_id))
+            await safe_edit(cb, text, kb, answer=False)
+            return True
+        if sub in ("pause", "resume", "cancel") and len(parts) == 3:
+            ann_id = int(parts[2])
+            target = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[sub]
+            ok = repo.set_announcement_status(ann_id, owner_id, target)  # type: ignore[arg-type]
+            if ok and target == "running":
+                announcer.wake()
+            await cb.answer("已更新" if ok else "任务状态已变更")
+            latest = repo.get_latest_announcement(owner_id)
+            if latest:
+                text, kb = render_announce_status_view(
+                    latest.id,
+                    latest.status,
+                    latest.target_desc,
+                    repo.get_announcement_counts(latest.id),
+                    allow_new=latest.status in ("done", "cancelled"),
+                )
+                await safe_edit(cb, text, kb, answer=False)
+            return True
+        return False
+
+    async def handle_payment_cb(cb: CallbackQuery, bot: Bot, owner_id: int, parts: list[str]) -> bool:
+        sub = parts[1]
+        if sub == "menu":
+            text, kb = render_payment_settings_view(repo.get_payment_profile(owner_id))
+            await safe_edit(cb, text, kb)
+            return True
+        if sub == "addr":
+            prune_state()
+            prompts[owner_id] = PendingPrompt(kind="pay_addr")
+            await safe_edit(
+                cb,
+                f"{tg_emoji(PAY)} <b>设置收款地址</b>\n\n<blockquote>请直接发送您的 TRC20 主收款地址（系统会自动截取前/中/尾四位核对码）：</blockquote>",
+                InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu", icon=NO)]]),
+            )
+            return True
+        if sub == "photo":
+            prune_state()
+            prompts[owner_id] = PendingPrompt(kind="pay_photo")
+            await safe_edit(
+                cb,
+                f"{tg_emoji(CLIP)} <b>上传钱包截图</b>\n\n<blockquote>请直接向机器人发送一张钱包地址截图图片：</blockquote>",
+                InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu", icon=NO)]]),
+            )
+            return True
+        if sub == "note":
+            prune_state()
+            prompts[owner_id] = PendingPrompt(kind="pay_note")
+            await safe_edit(
+                cb,
+                f"{tg_emoji(CHAT)} <b>设置底部补充说明</b>\n\n<blockquote>请发送底部附言（如 <code>另也支持 @okpay 收款</code>；发送 <code>清除</code> 可移除）：</blockquote>",
+                InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu", icon=NO)]]),
+            )
+            return True
+        if sub == "del_photo":
+            profile = repo.upsert_payment_profile(owner_id, photo_file_id=None)
+            await cb.answer("已清除收款截图")
+            text, kb = render_payment_settings_view(profile)
+            await safe_edit(cb, text, kb, answer=False)
+            return True
+        if sub == "preview":
+            profile = repo.get_payment_profile(owner_id)
+            if not profile or not profile.address.strip():
+                await cb.answer("请先设置收款地址", show_alert=True)
+                return True
+            try:
+                await send_payment_card(bot, chat_id=owner_id, profile=profile, unit=repo.currency_unit)
+                await cb.answer("已发送预览卡片")
+            except TelegramAPIError as exc:
+                await cb.answer(f"预览发送失败：{exc}", show_alert=True)
+            return True
+        if sub == "send" and len(parts) == 3:
+            cid = int(parts[2])
+            profile = repo.get_payment_profile(owner_id)
+            if not profile or not profile.address.strip():
+                await cb.answer("请先在首页「收款设置」中配置收款地址", show_alert=True)
+                return True
+            link_id = await announcer.pick_live_link(owner_id)
+            if not link_id:
+                await cb.answer("未找到可用的 Business 连接", show_alert=True)
+                return True
+            c = repo.get_contact(owner_id, cid)
+            due_tenths = -c.balance_tenths if (c and c.has_ledger and c.balance_tenths < 0) else 0
+            try:
+                await send_payment_card(
+                    bot,
+                    chat_id=cid,
+                    profile=profile,
+                    unit=repo.currency_unit,
+                    due_tenths=due_tenths,
+                    due_label="本次待结",
+                    business_connection_id=link_id,
+                )
+                repo.log_audit(owner_id, "send_payment", cid, f"due={due_tenths}")
+                await cb.answer("已发送收款卡片")
+            except (TelegramBadRequest, TelegramForbiddenError) as exc:
+                announcer.invalidate_link(owner_id)
+                await cb.answer(f"发送失败：{exc}", show_alert=True)
+            except TelegramAPIError as exc:
+                await cb.answer(f"发送失败：{exc}", show_alert=True)
+            return True
+        return False
+
+    @router.callback_query()
+    async def on_callback(cb: CallbackQuery, bot: Bot) -> None:
+        if not cb.from_user or not cb.data or not cb.message or cb.message.chat.type != ChatType.PRIVATE:
+            await cb.answer("无权操作", show_alert=True)
+            return
+        owner_id = cb.from_user.id
+        if not repo.is_owner(owner_id):
+            await cb.answer("无权操作", show_alert=True)
             return
 
-        if act == "ann" and len(parts) >= 2:
-            sub = parts[1]
-            if sub == "menu":
-                latest = repo.get_latest_announcement(owner_id)
-                if latest:
-                    text, kb = render_announce_status_view(
-                        latest.id,
-                        latest.status,
-                        latest.target_desc,
-                        repo.get_announcement_counts(latest.id),
-                        allow_new=latest.status in ("done", "cancelled"),
-                    )
-                    await safe_edit(cb, text, kb)
-                    return
-                text, kb = render_announce_picker_view(repo.list_owner_tags(owner_id))
-                await safe_edit(cb, text, kb)
-                return
-            if sub == "new":
-                text, kb = render_announce_picker_view(repo.list_owner_tags(owner_id))
-                await safe_edit(cb, text, kb)
-                return
-            if sub == "pick" and len(parts) >= 3:
-                tkey = ":".join(parts[2:])
-                prompts[owner_id] = PendingPrompt(kind="announce_body", extra=tkey)
-                await safe_edit(
-                    cb,
-                    f"{tg_emoji(ANNOUNCE)} <b>输入通知正文</b>\n\n<blockquote>目标范围：<code>{esc(_format_target_desc(tkey))}</code>\n请直接发送纯文本内容（最多 2000 字符）：</blockquote>",
-                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "home", icon=NO)]]),
-                )
-                return
-            if sub == "confirm":
-                draft = ann_drafts.get(owner_id)
-                if not draft or (time.monotonic() - draft.created_at > CONFIRM_TTL):
-                    await cb.answer("预览已过期，请重新发起", show_alert=True)
-                    return
-                try:
-                    ann_id = repo.create_announcement(owner_id, draft.target_label, draft.body_text, draft.chat_ids)
-                except RuntimeError:
-                    await cb.answer("已有进行中的通知任务", show_alert=True)
-                    return
-                ann_drafts.pop(owner_id, None)
-                announcer.wake()
-                await cb.answer("通知已启动")
-                text, kb = render_announce_status_view(ann_id, "running", draft.target_label, repo.get_announcement_counts(ann_id))
-                await safe_edit(cb, text, kb, answer=False)
-                return
-            if sub in ("pause", "resume", "cancel") and len(parts) == 3:
-                ann_id = int(parts[2])
-                target = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[sub]
-                ok = repo.set_announcement_status(ann_id, owner_id, target)  # type: ignore[arg-type]
-                if ok and target == "running":
-                    announcer.wake()
-                await cb.answer("已更新" if ok else "任务状态已变更")
-                latest = repo.get_latest_announcement(owner_id)
-                if latest:
-                    text, kb = render_announce_status_view(
-                        latest.id,
-                        latest.status,
-                        latest.target_desc,
-                        repo.get_announcement_counts(latest.id),
-                        allow_new=latest.status in ("done", "cancelled"),
-                    )
-                    await safe_edit(cb, text, kb, answer=False)
-                return
+        parts = cb.data.split(":")
+        act = parts[0]
+        prompts.pop(owner_id, None)
 
-        if act == "pay" and len(parts) >= 2:
-            sub = parts[1]
-            if sub == "menu":
-                text, kb = render_payment_settings_view(repo.get_payment_profile(owner_id))
+        try:
+            if act == "home":
+                text, kb = render_home(owner_id)
                 await safe_edit(cb, text, kb)
                 return
-            if sub == "addr":
-                prompts[owner_id] = PendingPrompt(kind="pay_addr")
-                await safe_edit(
-                    cb,
-                    f"{tg_emoji(PAY)} <b>设置收款地址</b>\n\n<blockquote>请直接发送您的 TRC20 主收款地址（系统会自动截取前/中/尾四位核对码）：</blockquote>",
-                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu", icon=NO)]]),
-                )
+            if await handle_contact_cb(cb, bot, owner_id, act, parts):
                 return
-            if sub == "photo":
-                prompts[owner_id] = PendingPrompt(kind="pay_photo")
-                await safe_edit(
-                    cb,
-                    f"{tg_emoji(CLIP)} <b>上传钱包截图</b>\n\n<blockquote>请直接向机器人发送一张钱包地址截图图片：</blockquote>",
-                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu", icon=NO)]]),
-                )
+            if await handle_settings_cb(cb, owner_id, act, parts):
                 return
-            if sub == "note":
-                prompts[owner_id] = PendingPrompt(kind="pay_note")
-                await safe_edit(
-                    cb,
-                    f"{tg_emoji(CHAT)} <b>设置底部补充说明</b>\n\n<blockquote>请发送底部附言（如 <code>另也支持 @okpay 收款</code>；发送 <code>清除</code> 可移除）：</blockquote>",
-                    InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu", icon=NO)]]),
-                )
+            if act == "ann" and len(parts) >= 2 and await handle_announce_cb(cb, owner_id, parts):
                 return
-            if sub == "del_photo":
-                profile = repo.upsert_payment_profile(owner_id, photo_file_id=None)
-                await cb.answer("已清除收款截图")
-                text, kb = render_payment_settings_view(profile)
-                await safe_edit(cb, text, kb, answer=False)
+            if act == "pay" and len(parts) >= 2 and await handle_payment_cb(cb, bot, owner_id, parts):
                 return
-            if sub == "preview":
-                profile = repo.get_payment_profile(owner_id)
-                if not profile or not profile.address.strip():
-                    await cb.answer("请先设置收款地址", show_alert=True)
-                    return
-                try:
-                    await send_payment_card(bot, chat_id=owner_id, profile=profile, unit=repo.currency_unit)
-                    await cb.answer("已发送预览卡片")
-                except TelegramAPIError as exc:
-                    await cb.answer(f"预览发送失败：{exc}", show_alert=True)
-                return
-            if sub == "send" and len(parts) == 3:
-                cid = int(parts[2])
-                profile = repo.get_payment_profile(owner_id)
-                if not profile or not profile.address.strip():
-                    await cb.answer("请先在首页「收款设置」中配置收款地址", show_alert=True)
-                    return
-                link_id = await announcer.pick_live_link(owner_id)
-                if not link_id:
-                    await cb.answer("未找到可用的 Business 连接", show_alert=True)
-                    return
-                c = repo.get_contact(owner_id, cid)
-                due_tenths = -c.balance_tenths if (c and c.has_ledger and c.balance_tenths < 0) else 0
-                try:
-                    await send_payment_card(
-                        bot,
-                        chat_id=cid,
-                        profile=profile,
-                        unit=repo.currency_unit,
-                        due_tenths=due_tenths,
-                        due_label="本次待结",
-                        business_connection_id=link_id,
-                    )
-                    repo.log_audit(owner_id, "send_payment", cid, f"due={due_tenths}")
-                    await cb.answer("已发送收款卡片")
-                except (TelegramBadRequest, TelegramForbiddenError) as exc:
-                    announcer.invalidate_link(owner_id)
-                    await cb.answer(f"发送失败：{exc}", show_alert=True)
-                except TelegramAPIError as exc:
-                    await cb.answer(f"发送失败：{exc}", show_alert=True)
-                return
-
-        await cb.answer("未知操作")
+            await cb.answer("未知操作")
+        except ValueError:
+            await cb.answer("参数无效", show_alert=True)
 
     return router

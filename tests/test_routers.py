@@ -320,3 +320,88 @@ async def test_payment_card_admin_and_business_triggers(tmp_path: Path):
     finally:
         await bot.session.close()
         repo.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_guards_invalid_callback_and_link_cache(tmp_path: Path):
+    repo = LedgerRepository(tmp_path / "lf.db")
+    bot = Bot(token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    bot.session.make_request = AsyncMock(return_value=SimpleNamespace(message_id=99))
+    try:
+        repo.upsert_link("L1", 1, True)
+        repo.upsert_link("L2", 2, True)
+        receipts = ReceiptDispatcher(repo, bot)
+        announcer = AnnouncementDispatcher(repo, bot)
+        dp = Dispatcher()
+        dp.include_router(create_business_router(repo, receipts))
+        dp.include_router(create_admin_router(repo, receipts, announcer, tmp_path / "bak", admin_ids=frozenset({1})))
+
+        def cb_as(uid: int, user_id: int, data: str, mid: int) -> Update:
+            return Update.model_validate(
+                {
+                    "update_id": uid,
+                    "callback_query": {
+                        "id": f"cb_{uid}",
+                        "from": {"id": user_id, "is_bot": False, "first_name": "U"},
+                        "chat_instance": "ci",
+                        "data": data,
+                        "message": {"message_id": mid, "date": 1700000000, "chat": {"id": user_id, "type": "private"}, "text": "x"},
+                    },
+                }
+            )
+
+        # Non-admin does not see backup/health buttons and cannot invoke cfg:backup
+        await dp.feed_update(bot, cb_as(1, 2, "cfg:menu", 10))
+        edit_calls = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "EditMessageText"]
+        assert edit_calls and "cfg:backup" not in str(edit_calls[-1].reply_markup)
+
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(bot, cb_as(2, 2, "cfg:backup", 11))
+        ans_calls = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "AnswerCallbackQuery"]
+        assert ans_calls and "无权" in (ans_calls[-1].text or "")
+
+        # Admin backup succeeds, second immediate call hits cooldown
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(bot, cb_as(3, 1, "cfg:backup", 12))
+        await dp.feed_update(bot, cb_as(4, 1, "cfg:backup", 13))
+        ans_calls = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "AnswerCallbackQuery"]
+        assert "热备份完成" in (ans_calls[0].text or "")
+        assert "冷却中" in (ans_calls[1].text or "")
+
+        # Malformed callback argument returns alert cleanly instead of crashing
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(bot, cb_as(5, 1, "ct:notanint", 14))
+        ans_calls = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "AnswerCallbackQuery"]
+        assert ans_calls and "参数无效" in (ans_calls[-1].text or "")
+
+        # Business link_cache avoids duplicate DB queries for repeat messages on same link_id
+        orig_get_link = repo.get_link
+        calls = 0
+
+        def tracked_get_link(lid: str):
+            nonlocal calls
+            calls += 1
+            return orig_get_link(lid)
+
+        repo.get_link = tracked_get_link  # type: ignore[method-assign]
+        for uid, mid in [(6, 101), (7, 102)]:
+            await dp.feed_update(
+                bot,
+                Update.model_validate(
+                    {
+                        "update_id": uid,
+                        "business_message": {
+                            "business_connection_id": "L1",
+                            "message_id": mid,
+                            "date": 1700000000,
+                            "chat": {"id": 20, "type": "private"},
+                            "from": {"id": 20, "is_bot": False, "first_name": "Cust"},
+                            "text": "hi",
+                        },
+                    }
+                ),
+            )
+        assert calls == 1
+    finally:
+        await bot.session.close()
+        repo.close()

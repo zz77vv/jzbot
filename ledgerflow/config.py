@@ -19,6 +19,7 @@ class AppConfig:
     backup_dir: Path
     tz_offset_hours: int = 8
     currency_unit: str = "USDT"
+    admin_ids: frozenset[int] = frozenset()
 
     @classmethod
     def load(cls) -> AppConfig:
@@ -56,6 +57,11 @@ class AppConfig:
         backup_dir = Path(backup_raw).expanduser().resolve() if backup_raw else db_path.parent / "backups"
         tz_offset = int(read_key("LEDGERFLOW_TZ_OFFSET", "8"))
         currency = read_key("LEDGERFLOW_CURRENCY", "USDT") or "USDT"
+        admin_raw = read_key("LEDGERFLOW_ADMIN_IDS")
+        try:
+            admin_ids = frozenset(int(x.strip()) for x in admin_raw.split(",") if x.strip())
+        except ValueError as exc:
+            raise RuntimeError("LEDGERFLOW_ADMIN_IDS must be comma-separated integers") from exc
 
         return cls(
             bot_token=token,
@@ -65,6 +71,7 @@ class AppConfig:
             backup_dir=backup_dir,
             tz_offset_hours=tz_offset,
             currency_unit=currency,
+            admin_ids=admin_ids,
         )
 
 

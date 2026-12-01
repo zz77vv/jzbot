@@ -44,12 +44,17 @@ def render_statement_card(repo: LedgerRepository, owner_id: int, chat_id: int, t
 def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, tz_offset: int = 8) -> Router:
     router = Router(name="business")
     profile_cache: dict[tuple[int, int], tuple[str | None, str | None, str | None]] = {}
+    link_cache: dict[str, tuple[int, bool]] = {}
 
     @router.business_connection()
     async def on_business_connection(event: BusinessConnection, bot: Bot) -> None:
         if not event.user:
             return
-        repo.upsert_link(event.id, event.user.id, bool(event.is_enabled))
+        enabled = bool(event.is_enabled)
+        repo.upsert_link(event.id, event.user.id, enabled)
+        if len(link_cache) >= 2000:
+            link_cache.clear()
+        link_cache[event.id] = (event.user.id, enabled)
         logger.info("Business link %s updated for owner %s (enabled=%s)", event.id, event.user.id, event.is_enabled)
         if event.is_enabled and repo.mark_welcomed(event.user.id):
             try:
@@ -77,15 +82,20 @@ def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, 
         if not link_id:
             return
 
-        link_info = repo.get_link(link_id)
+        link_info = link_cache.get(link_id)
         if link_info is None:
-            try:
-                remote = await bot.get_business_connection(link_id)
-                repo.upsert_link(remote.id, remote.user.id, bool(remote.is_enabled))
-                link_info = (remote.user.id, bool(remote.is_enabled))
-            except TelegramAPIError as exc:
-                logger.warning("Cannot resolve business link %s: %s", link_id, exc)
-                return
+            link_info = repo.get_link(link_id)
+            if link_info is None:
+                try:
+                    remote = await bot.get_business_connection(link_id)
+                    repo.upsert_link(remote.id, remote.user.id, bool(remote.is_enabled))
+                    link_info = (remote.user.id, bool(remote.is_enabled))
+                except TelegramAPIError as exc:
+                    logger.warning("Cannot resolve business link %s: %s", link_id, exc)
+                    return
+            if len(link_cache) >= 2000:
+                link_cache.clear()
+            link_cache[link_id] = link_info
 
         owner_id, enabled = link_info
         if not enabled:

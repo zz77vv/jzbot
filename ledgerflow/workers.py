@@ -253,7 +253,9 @@ class AnnouncementDispatcher:
         except TelegramNetworkError as exc:
             self.repo.finish_delivery(dlv.id, "uncertain", error_text=f"Uncertain network delivery: {exc}")
         except (TelegramBadRequest, TelegramForbiddenError) as exc:
-            self.invalidate_link(job.owner_id)
+            low = str(exc).lower()
+            if "business" in low or "connection" in low:
+                self.invalidate_link(job.owner_id)
             self.repo.finish_delivery(dlv.id, "failed", error_text=f"{type(exc).__name__}: {exc}")
         except TelegramAPIError as exc:
             self.repo.finish_delivery(dlv.id, "failed", error_text=f"{type(exc).__name__}: {exc}")
