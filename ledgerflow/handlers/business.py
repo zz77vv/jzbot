@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections import OrderedDict
 from collections.abc import Callable
 
 from aiogram import Bot, F, Router
@@ -10,12 +12,12 @@ from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BusinessConnection, InputRichMessage, Message, ReplyParameters
 
-from ledgerflow.domain import esc, fmt_money, is_excess_decimal_tx, parse_chat_intent
+from ledgerflow.domain import esc, fmt_money, is_excess_decimal_tx, mask_secret, parse_chat_intent
 from ledgerflow.emojis import BOLT, CASH, DOWN, INFO, UP, WARN, tg_emoji
 from ledgerflow.handlers import send_payment_card
 from ledgerflow.repository import LedgerRepository
 from ledgerflow.ui import format_tx_line
-from ledgerflow.workers import ReceiptDispatcher
+from ledgerflow.workers import BusinessLinkCache, ReceiptDispatcher
 
 logger = logging.getLogger(__name__)
 
@@ -53,24 +55,46 @@ def create_business_router(
     receipts: ReceiptDispatcher,
     tz_offset: int = 8,
     on_link_change: Callable[[int], None] | None = None,
+    link_cache: BusinessLinkCache | None = None,
 ) -> Router:
     router = Router(name="business")
     profile_cache: dict[tuple[int, int], tuple[str | None, str | None, str | None]] = {}
-    link_cache: dict[str, tuple[int, bool]] = {}
+    shared_links = link_cache or receipts.link_cache
+    chat_locks: OrderedDict[tuple[int, int], asyncio.Lock] = OrderedDict()
+
+    def get_chat_lock(key: tuple[int, int]) -> asyncio.Lock:
+        lock = chat_locks.get(key)
+        if lock is not None:
+            chat_locks.move_to_end(key)
+            return lock
+        while len(chat_locks) >= 2000:
+            oldest_key, oldest_lock = next(iter(chat_locks.items()))
+            if oldest_lock.locked():
+                break
+            chat_locks.pop(oldest_key, None)
+        lock = asyncio.Lock()
+        chat_locks[key] = lock
+        return lock
 
     @router.business_connection()
     async def on_business_connection(event: BusinessConnection, bot: Bot) -> None:
         if not event.user:
             return
-        enabled = bool(event.is_enabled)
+        rights = getattr(event, "rights", None)
+        can_reply = rights is None or getattr(rights, "can_reply", True) is not False
+        enabled = bool(event.is_enabled) and can_reply
         repo.upsert_link(event.id, event.user.id, enabled)
-        if len(link_cache) >= 2000:
-            link_cache.clear()
-        link_cache[event.id] = (event.user.id, enabled)
+        shared_links.set_link(event.id, event.user.id, enabled)
         if on_link_change is not None:
             on_link_change(event.user.id)
-        logger.info("Business link %s updated for owner %s (enabled=%s)", event.id, event.user.id, event.is_enabled)
-        if event.is_enabled and repo.mark_welcomed(event.user.id):
+        logger.info(
+            "Business link %s updated for owner %s (enabled=%s, can_reply=%s)",
+            mask_secret(event.id),
+            event.user.id,
+            event.is_enabled,
+            can_reply,
+        )
+        if enabled and repo.mark_welcomed(event.user.id):
             try:
                 await bot.send_message(
                     chat_id=event.user.id,
@@ -96,20 +120,21 @@ def create_business_router(
         if not link_id:
             return
 
-        link_info = link_cache.get(link_id)
+        link_info = shared_links.get_link(link_id)
         if link_info is None:
             link_info = repo.get_link(link_id)
             if link_info is None:
                 try:
                     remote = await bot.get_business_connection(link_id)
-                    repo.upsert_link(remote.id, remote.user.id, bool(remote.is_enabled))
-                    link_info = (remote.user.id, bool(remote.is_enabled))
+                    rights = getattr(remote, "rights", None)
+                    can_reply = rights is None or getattr(rights, "can_reply", True) is not False
+                    eff_enabled = bool(remote.is_enabled) and can_reply
+                    repo.upsert_link(remote.id, remote.user.id, eff_enabled)
+                    link_info = (remote.user.id, eff_enabled)
                 except TelegramAPIError as exc:
-                    logger.warning("Cannot resolve business link %s: %s", link_id, exc)
+                    logger.warning("Cannot resolve business link %s: %s", mask_secret(link_id), exc)
                     return
-            if len(link_cache) >= 2000:
-                link_cache.clear()
-            link_cache[link_id] = link_info
+            shared_links.set_link(link_id, link_info[0], link_info[1])
 
         owner_id, enabled = link_info
         if not enabled:
@@ -129,6 +154,10 @@ def create_business_router(
         if not sender or sender.is_bot or sender.id != owner_id:
             return
 
+        # 转发消息不作为记账指令处理，防止转发历史记录或他人聊天触发误记账
+        if getattr(message, "forward_origin", None) is not None:
+            return
+
         intent = parse_chat_intent(message.text)
         if intent is None:
             if is_excess_decimal_tx(message.text):
@@ -144,107 +173,109 @@ def create_business_router(
                     pass
             return
 
-        if intent.kind == "query":
-            card = render_statement_card(repo, owner_id, chat.id, tz_offset)
-            try:
-                await bot.send_rich_message(
-                    chat_id=chat.id,
-                    rich_message=InputRichMessage(html=card),
-                    business_connection_id=link_id,
-                    reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
-                )
-            except TelegramAPIError as exc:
-                logger.warning("Failed sending statement card to %s: %s", chat.id, exc)
-            return
-
-        if intent.kind in ("in", "out"):
-            try:
-                res = repo.post_entry(
-                    owner_id=owner_id,
-                    chat_id=chat.id,
-                    tg_msg_id=message.message_id,
-                    link_id=link_id,
-                    kind=intent.kind,
-                    amount_tenths=intent.amount_tenths,
-                    note=intent.note,
-                    username=chat.username,
-                    first_name=chat.first_name,
-                    last_name=chat.last_name,
-                )
-            except OverflowError:
-                logger.warning("Ignored overflow amount for owner %s chat %s", owner_id, chat.id)
-                return
-            if res.applied:
-                receipts.wake()
-            return
-
-        if intent.kind == "undo":
-            res = repo.void_last_entry(
-                owner_id=owner_id,
-                chat_id=chat.id,
-                actor_id=owner_id,
-                tg_msg_id=message.message_id,
-                link_id=link_id,
-            )
-            if res.applied:
-                receipts.wake()
-            elif res.reason == "nothing_to_void":
+        # 同一客户的记账/撤销/清账/查账严格串行化，防止并发乱序
+        async with get_chat_lock((owner_id, chat.id)):
+            if intent.kind == "query":
+                card = render_statement_card(repo, owner_id, chat.id, tz_offset)
                 try:
-                    await bot.send_message(
+                    await bot.send_rich_message(
                         chat_id=chat.id,
-                        text=f"{tg_emoji(INFO)} 暂无可撤销的有效入账/出账流水。",
-                        parse_mode=ParseMode.HTML,
+                        rich_message=InputRichMessage(html=card),
                         business_connection_id=link_id,
                         reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
                     )
-                except TelegramAPIError:
-                    pass
-            return
-
-        if intent.kind == "settle":
-            res = repo.settle_balance(
-                owner_id=owner_id,
-                chat_id=chat.id,
-                actor_id=owner_id,
-                tg_msg_id=message.message_id,
-                link_id=link_id,
-            )
-            if res.applied:
-                receipts.wake()
-            return
-
-        if intent.kind == "pay":
-            profile = repo.get_payment_profile(owner_id)
-            if not profile or not profile.address.strip():
-                try:
-                    await bot.send_message(
-                        chat_id=owner_id,
-                        text=f"{tg_emoji(WARN)} 尚未配置收款地址，请发送 /start →「收款设置」完成配置。",
-                        parse_mode=ParseMode.HTML,
-                    )
-                except TelegramAPIError:
-                    pass
+                except TelegramAPIError as exc:
+                    logger.warning("Failed sending statement card to %s: %s", chat.id, exc)
                 return
 
-            if intent.amount_tenths > 0:
-                due_tenths = intent.amount_tenths
-                due_label = "本次应收"
-            else:
-                c = repo.get_contact(owner_id, chat.id)
-                due_tenths = -c.balance_tenths if (c and c.has_ledger and c.balance_tenths < 0) else 0
-                due_label = "本次待结"
+            if intent.kind in ("in", "out"):
+                try:
+                    res = repo.post_entry(
+                        owner_id=owner_id,
+                        chat_id=chat.id,
+                        tg_msg_id=message.message_id,
+                        link_id=link_id,
+                        kind=intent.kind,
+                        amount_tenths=intent.amount_tenths,
+                        note=intent.note,
+                        username=chat.username,
+                        first_name=chat.first_name,
+                        last_name=chat.last_name,
+                    )
+                except OverflowError:
+                    logger.warning("Ignored overflow amount for owner %s chat %s", owner_id, chat.id)
+                    return
+                if res.applied:
+                    receipts.wake()
+                return
 
-            try:
-                await send_payment_card(
-                    bot,
+            if intent.kind == "undo":
+                res = repo.void_last_entry(
+                    owner_id=owner_id,
                     chat_id=chat.id,
-                    profile=profile,
-                    unit=repo.currency_unit,
-                    due_tenths=due_tenths,
-                    due_label=due_label,
-                    business_connection_id=link_id,
+                    actor_id=owner_id,
+                    tg_msg_id=message.message_id,
+                    link_id=link_id,
                 )
-            except TelegramAPIError as exc:
-                logger.warning("Failed sending payment card to %s: %s", chat.id, exc)
+                if res.applied:
+                    receipts.wake()
+                elif res.reason == "nothing_to_void":
+                    try:
+                        await bot.send_message(
+                            chat_id=chat.id,
+                            text=f"{tg_emoji(INFO)} 暂无可撤销的有效入账/出账流水。",
+                            parse_mode=ParseMode.HTML,
+                            business_connection_id=link_id,
+                            reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+                        )
+                    except TelegramAPIError:
+                        pass
+                return
+
+            if intent.kind == "settle":
+                res = repo.settle_balance(
+                    owner_id=owner_id,
+                    chat_id=chat.id,
+                    actor_id=owner_id,
+                    tg_msg_id=message.message_id,
+                    link_id=link_id,
+                )
+                if res.applied:
+                    receipts.wake()
+                return
+
+            if intent.kind == "pay":
+                profile = repo.get_payment_profile(owner_id)
+                if not profile or not profile.address.strip():
+                    try:
+                        await bot.send_message(
+                            chat_id=owner_id,
+                            text=f"{tg_emoji(WARN)} 尚未配置收款地址，请发送 /start →「收款设置」完成配置。",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except TelegramAPIError:
+                        pass
+                    return
+
+                if intent.amount_tenths > 0:
+                    due_tenths = intent.amount_tenths
+                    due_label = "本次应收"
+                else:
+                    c = repo.get_contact(owner_id, chat.id)
+                    due_tenths = -c.balance_tenths if (c and c.has_ledger and c.balance_tenths < 0) else 0
+                    due_label = "本次待结"
+
+                try:
+                    await send_payment_card(
+                        bot,
+                        chat_id=chat.id,
+                        profile=profile,
+                        unit=repo.currency_unit,
+                        due_tenths=due_tenths,
+                        due_label=due_label,
+                        business_connection_id=link_id,
+                    )
+                except TelegramAPIError as exc:
+                    logger.warning("Failed sending payment card to %s: %s", chat.id, exc)
 
     return router

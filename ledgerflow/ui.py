@@ -304,17 +304,23 @@ def render_report_view(rep: FinancialReport, unit: str = "USDT") -> tuple[str, I
     net_sign = "+" if rep.net_flow > 0 else ""
     medals = (GOLD, SILVER, BRONZE)
 
+    table_rows = [
+        ("净流入", f"<u><b><code>{net_sign}{fmt_money(rep.net_flow, unit)}</code></b></u>"),
+        ("总入账", f"<code>+{fmt_money(rep.total_in, unit)}</code>"),
+        ("总出账", f"<code>-{fmt_money(rep.total_out, unit)}</code>"),
+    ]
+    if rep.cross_period_void_net != 0:
+        v_sign = "+" if rep.cross_period_void_net > 0 else ""
+        table_rows.append(("跨期冲正", f"<code>{v_sign}{fmt_money(rep.cross_period_void_net, unit)}</code>"))
+    table_rows.extend(
+        [
+            ("有效笔数", f"<code>{rep.tx_count}</code> 笔"),
+            ("活跃客户", f"<code>{rep.active_contacts}</code> 人"),
+        ]
+    )
     blocks = [
         f"<h3>{tg_emoji(CHART)} 财务报表 · {labels[period]}</h3>",
-        _kv_table(
-            [
-                ("净流入", f"<u><b><code>{net_sign}{fmt_money(rep.net_flow, unit)}</code></b></u>"),
-                ("总入账", f"<code>+{fmt_money(rep.total_in, unit)}</code>"),
-                ("总出账", f"<code>-{fmt_money(rep.total_out, unit)}</code>"),
-                ("有效笔数", f"<code>{rep.tx_count}</code> 笔"),
-                ("活跃客户", f"<code>{rep.active_contacts}</code> 人"),
-            ]
-        ),
+        _kv_table(table_rows),
     ]
     if rep.top_positive:
         pos_rows = [
@@ -347,7 +353,7 @@ def render_report_view(rep: FinancialReport, unit: str = "USDT") -> tuple[str, I
     return ("".join(blocks), kb)
 
 
-def render_settings_view(d: DashboardStats, *, is_admin: bool = True) -> tuple[str, InlineKeyboardMarkup]:
+def render_settings_view(d: DashboardStats, *, is_admin: bool = False) -> tuple[str, InlineKeyboardMarkup]:
     text = (
         f"<h3>{tg_emoji(SETTINGS)} 系统维护与设置</h3>"
         + _kv_table(
@@ -385,8 +391,9 @@ def render_receipts_view(
     if not items:
         body = "当前队列为空，所有回执均已送达。"
     else:
+        status_labels = {"pending": "待重试", "uncertain": "状态不确定", "failed": "已失败"}
         body = "<br>".join(
-            f"<code>#{r.id}</code> 客户 <code>{r.chat_id}</code> · 尝试 <code>{r.attempts}</code> 次"
+            f"<code>#{r.id}</code> [{status_labels.get(r.status, r.status)}] 客户 <code>{r.chat_id}</code> · 尝试 <code>{r.attempts}</code> 次"
             + (f" · {esc(r.last_error[:36])}" if r.last_error else "")
             for r in items
         )

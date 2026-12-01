@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 from dataclasses import dataclass
@@ -21,10 +22,16 @@ MAX_NOTE_LEN = 80
 #   +100货款        -> deposit 100 with note "货款"
 #   +100.50        -> deposit 100.5
 #   -20.5 结账      -> withdraw 20.5 with note "结账"
-# Requires whitespace or Chinese char before optional note so "+10USDT" or "+1.23" are never misparsed!
-_TX_RE = re.compile(r"^([+-])(\d+)(?:\.(\d)0?)?(?:(?:\s+|(?=[\u4e00-\u9fff]))(.+))?$", re.DOTALL)
-_EXCESS_DECIMAL_RE = re.compile(r"^[+-]\d+\.\d{2,}(?:(?:\s+|(?=[\u4e00-\u9fff])).*)?$", re.DOTALL)
+# 仅匹配单行文本，且要求金额后有空白或中文字符，防止 "+10USDT"、"+1.23" 或多行聊天文本误触发
+_TX_RE = re.compile(r"^([+-])(\d+)(?:\.(\d)0?)?(?:(?:\s+|(?=[\u4e00-\u9fff]))([^\r\n]+))?$")
+_EXCESS_DECIMAL_RE = re.compile(r"^[+-]\d+\.\d{2,}(?:(?:\s+|(?=[\u4e00-\u9fff]))[^\r\n]*)?$")
 _PAY_RE = re.compile(r"^地址(?:\s+(\d+)(?:\.(\d)0?)?)?$")
+# 拦截常见国际手机号（如 +86 13800138000 / +1 415-555-0100）被误识别为入账指令
+_PHONE_TAIL_RE = re.compile(r"^[\d\s\-()]{7,20}$")
+_BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_BASE58_INDEX = {ch: idx for idx, ch in enumerate(_BASE58_ALPHABET)}
+_EVM_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+_EVM_NETWORKS = frozenset({"ERC20", "BEP20", "BSC", "ETH", "ARB", "ARBITRUM", "OP", "OPTIMISM", "POLYGON", "MATIC", "BASE", "AVAX"})
 
 IntentKind = Literal["in", "out", "undo", "query", "settle", "pay"]
 
@@ -47,6 +54,9 @@ def parse_chat_intent(text: str | None) -> ParsedIntent | None:
       - `//` / `清账` / `结清`    : settle/clear balance to 0
     """
     if not text:
+        return None
+    # 多行消息几乎都是普通聊天或复制粘贴文本，不作为快捷记账指令触发
+    if "\n" in text or "\r" in text:
         return None
     s = text.strip().replace("＋", "+").replace("－", "-").replace("／", "/").replace("．", ".")
     if not s:
@@ -77,6 +87,11 @@ def parse_chat_intent(text: str | None) -> ParsedIntent | None:
     sign, int_part, frac_part, raw_note = m.groups()
     if len(int_part.lstrip("0") or "0") > MAX_INT_DIGITS:
         return None
+    # 防误触：+区号(1~3位) 空格 纯数字/短横线电话号码（7~15位数字），判定为手机号而非记账
+    if sign == "+" and frac_part is None and raw_note and len(int_part) <= 3 and _PHONE_TAIL_RE.match(raw_note.strip()):
+        digits_only = re.sub(r"\D", "", raw_note)
+        if 7 <= len(digits_only) <= 15:
+            return None
     tenths = int(int_part) * 10 + (int(frac_part) if frac_part is not None else 0)
     if tenths <= 0:
         return None
@@ -92,12 +107,77 @@ def parse_chat_intent(text: str | None) -> ParsedIntent | None:
 
 def is_excess_decimal_tx(text: str | None) -> bool:
     """判断输入是否为超过 1 位小数的无效记账指令（如 +10.25），用于给出明确提醒。"""
-    if not text:
+    if not text or "\n" in text or "\r" in text:
         return False
     s = text.strip().replace("＋", "+").replace("－", "-").replace("．", ".")
     if not s or _TX_RE.match(s):
         return False
     return bool(_EXCESS_DECIMAL_RE.match(s))
+
+
+def check_safe_tenths(*values: int) -> None:
+    """统一校验金额或累计值未超出安全边界，防止 SQLite INT64 溢出。"""
+    for v in values:
+        if abs(v) > MAX_SAFE_TENTHS:
+            raise OverflowError("Ledger value exceeds safe INT64 bounds")
+
+
+def mask_secret(value: str | None, keep: int = 4) -> str:
+    """对日志中的敏感标识（如 Business connection ID）进行脱敏。"""
+    s = (value or "").strip()
+    if not s:
+        return "<empty>"
+    if len(s) <= keep * 2:
+        return "*" * len(s)
+    return f"{s[:keep]}...{s[-keep:]}"
+
+
+def _decode_base58_25(address: str) -> bytes | None:
+    """将 Base58Check 地址解码为固定 25 字节（含 21 字节载荷 + 4 字节双 SHA256 校验和）。"""
+    num = 0
+    for ch in address:
+        val = _BASE58_INDEX.get(ch)
+        if val is None:
+            return None
+        num = num * 58 + val
+    try:
+        raw = num.to_bytes(25, "big")
+    except OverflowError:
+        return None
+    # 校验前导 '1' 对应的前导 0x00 字节数（TRON 地址首字节 0x41，不应有前导 '1'）
+    leading_ones = len(address) - len(address.lstrip("1"))
+    leading_zeros = len(raw) - len(raw.lstrip(b"\x00"))
+    if leading_ones != leading_zeros:
+        return None
+    return raw
+
+
+def validate_payment_address(address: str, network: str = "TRC20") -> tuple[bool, str]:
+    """按对应区块链网络校验收款地址格式与校验和，防止手误配错收款地址。"""
+    addr = address.strip()
+    if not addr or any(ch.isspace() for ch in addr):
+        return (False, "地址不能为空且不能包含空格或换行")
+
+    net = (network or "TRC20").strip().upper()
+    if net in ("TRC20", "TRON", "TRX"):
+        if len(addr) != 34 or not addr.startswith("T"):
+            return (False, "TRC20 地址须为以 T 开头的 34 位 Base58 字符串")
+        raw = _decode_base58_25(addr)
+        if raw is None or raw[0] != 0x41:
+            return (False, "TRC20 地址包含非法字符或版本前缀不正确")
+        checksum = hashlib.sha256(hashlib.sha256(raw[:-4]).digest()).digest()[:4]
+        if checksum != raw[-4:]:
+            return (False, "TRC20 地址校验和验证失败，请核对是否漏字或错字")
+        return (True, "")
+
+    if net in _EVM_NETWORKS:
+        if not _EVM_ADDR_RE.match(addr):
+            return (False, f"{net} 地址须为 0x 开头的 42 位十六进制字符串")
+        return (True, "")
+
+    if len(addr) < 12 or len(addr) > 128 or not addr.isascii():
+        return (False, "地址长度须在 12~128 位 ASCII 字符之间")
+    return (True, "")
 
 
 def fmt_num(tenths: int) -> str:

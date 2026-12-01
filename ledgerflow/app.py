@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from logging.handlers import RotatingFileHandler
 
 from aiogram import Bot, Dispatcher
@@ -13,7 +14,7 @@ from ledgerflow.config import AppConfig, ProcessLock
 from ledgerflow.handlers.admin import create_admin_router
 from ledgerflow.handlers.business import create_business_router
 from ledgerflow.repository import LedgerRepository
-from ledgerflow.workers import AnnouncementDispatcher, ReceiptDispatcher
+from ledgerflow.workers import AnnouncementDispatcher, BackupScheduler, BusinessLinkCache, ReceiptDispatcher
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,11 @@ def setup_logging(cfg: AppConfig) -> None:
 
     fh = RotatingFileHandler(cfg.log_path, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8")
     fh.setFormatter(fmt)
+    if os.name == "posix" and cfg.log_path.exists():
+        try:
+            os.chmod(cfg.log_path, 0o600)
+        except OSError:
+            pass
     sh = logging.StreamHandler()
     sh.setFormatter(fmt)
     root.addHandler(fh)
@@ -36,20 +42,49 @@ def setup_logging(cfg: AppConfig) -> None:
 
 async def run_async(cfg: AppConfig) -> None:
     repo = LedgerRepository(cfg.db_path, cfg.currency_unit)
-    ok, fk = repo.health_check()
+    ok, fk, issues = repo.health_check_detailed()
     if not ok or fk != 0:
         repo.close()
         raise RuntimeError(f"Database health check failed (quick_check={ok}, fk_errors={fk})")
+    if issues:
+        logger.error("Ledger consistency check found %s issue(s) (no data auto-modified): %s", len(issues), issues[0])
+    if not cfg.admin_ids:
+        logger.warning("LEDGERFLOW_ADMIN_IDS is empty; system maintenance actions (backup/health) are disabled by default")
 
     bot = Bot(token=cfg.bot_token)
     dp = Dispatcher()
 
-    receipts = ReceiptDispatcher(repo, bot)
-    announcer = AnnouncementDispatcher(repo, bot)
+    link_cache = BusinessLinkCache()
+    receipts = ReceiptDispatcher(repo, bot, link_cache=link_cache)
+    announcer = AnnouncementDispatcher(repo, bot, link_cache=link_cache)
+    backups = BackupScheduler(
+        repo,
+        cfg.backup_dir,
+        interval_hours=cfg.auto_backup_hours,
+        keep_count=cfg.backup_keep,
+        mirror_dir=cfg.backup_mirror_dir,
+    )
 
-    dp.include_router(create_business_router(repo, receipts, cfg.tz_offset_hours, on_link_change=announcer.invalidate_link))
     dp.include_router(
-        create_admin_router(repo, receipts, announcer, cfg.backup_dir, cfg.tz_offset_hours, admin_ids=cfg.admin_ids)
+        create_business_router(
+            repo,
+            receipts,
+            cfg.tz_offset_hours,
+            on_link_change=announcer.invalidate_link,
+            link_cache=link_cache,
+        )
+    )
+    dp.include_router(
+        create_admin_router(
+            repo,
+            receipts,
+            announcer,
+            cfg.backup_dir,
+            cfg.tz_offset_hours,
+            admin_ids=cfg.admin_ids,
+            backup_mirror_dir=cfg.backup_mirror_dir,
+            backup_keep=cfg.backup_keep,
+        )
     )
 
     @dp.startup()
@@ -59,9 +94,11 @@ async def run_async(cfg: AppConfig) -> None:
         await bot.set_my_commands([BotCommand(command="start", description="打开记账财务总控台")])
         receipts.start()
         announcer.start()
+        backups.start()
 
     @dp.shutdown()
     async def on_shutdown() -> None:
+        await backups.stop()
         await announcer.stop()
         await receipts.stop()
         repo.close()

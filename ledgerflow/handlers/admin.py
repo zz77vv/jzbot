@@ -17,7 +17,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputRichMessage, Message
 
-from ledgerflow.domain import esc, fmt_money, parse_chat_intent
+from ledgerflow.domain import address_checksum_parts, esc, fmt_money, parse_chat_intent, validate_payment_address
 from ledgerflow.emojis import ANNOUNCE, CHAT, CLIP, EDIT, HOME, NO, OK, PAY, TAG, TRASH, WARN, tg_emoji
 from ledgerflow.handlers import send_payment_card
 from ledgerflow.repository import LedgerRepository
@@ -37,7 +37,7 @@ from ledgerflow.ui import (
     render_settings_view,
     strip_button_icons,
 )
-from ledgerflow.workers import AnnouncementDispatcher, ReceiptDispatcher
+from ledgerflow.workers import AnnouncementDispatcher, ReceiptDispatcher, prune_backup_files
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,23 @@ class SettleToken:
     chat_id: int
     expected_balance: int
     expected_tx_count: int
+    created_at: float
+
+
+@dataclass(frozen=True)
+class PayAddrToken:
+    owner_id: int
+    network: str
+    new_address: str
+    old_address: str
+    had_photo: bool
+    created_at: float
+
+
+@dataclass(frozen=True)
+class AdjustToken:
+    owner_id: int
+    chat_id: int
     created_at: float
 
 
@@ -103,16 +120,48 @@ def create_admin_router(
     backup_dir: Path,
     tz_offset: int = 8,
     admin_ids: frozenset[int] = frozenset(),
+    backup_mirror_dir: Path | None = None,
+    backup_keep: int = 10,
 ) -> Router:
     router = Router(name="admin")
     prompts: OrderedDict[int, PendingPrompt] = OrderedDict()
     last_list_cb: OrderedDict[int, str] = OrderedDict()
     settle_tokens: OrderedDict[str, SettleToken] = OrderedDict()
+    pay_addr_tokens: OrderedDict[str, PayAddrToken] = OrderedDict()
+    adjust_tokens: OrderedDict[str, AdjustToken] = OrderedDict()
     ann_drafts: OrderedDict[int, AnnounceDraft] = OrderedDict()
+    owner_locks: OrderedDict[int, asyncio.Lock] = OrderedDict()
+    seen_cb_ids: OrderedDict[str, float] = OrderedDict()
     last_backup_at = 0.0
 
     def is_sys_admin(owner_id: int) -> bool:
-        return not admin_ids or owner_id in admin_ids
+        # 严格最小权限：仅显式配置在 LEDGERFLOW_ADMIN_IDS 中的系统管理员允许执行全局维护操作
+        return owner_id in admin_ids
+
+    def get_owner_lock(owner_id: int) -> asyncio.Lock:
+        lock = owner_locks.get(owner_id)
+        if lock is not None:
+            owner_locks.move_to_end(owner_id)
+            return lock
+        while len(owner_locks) >= MAX_STATE_ENTRIES:
+            oldest_k, oldest_lock = next(iter(owner_locks.items()))
+            if oldest_lock.locked():
+                break
+            owner_locks.pop(oldest_k, None)
+        lock = asyncio.Lock()
+        owner_locks[owner_id] = lock
+        return lock
+
+    def _prune_token_dict(store: OrderedDict[str, object], owner_id: int | None = None) -> None:
+        now = time.monotonic()
+        for k in [k for k, v in store.items() if now - getattr(v, "created_at", 0.0) > CONFIRM_TTL]:
+            store.pop(k, None)
+        if owner_id is not None:
+            owner_keys = [k for k, v in store.items() if getattr(v, "owner_id", None) == owner_id]
+            for k in owner_keys[: max(0, len(owner_keys) - (MAX_TOKENS_PER_OWNER - 1))]:
+                store.pop(k, None)
+        while len(store) > MAX_TOKENS:
+            store.popitem(last=False)
 
     def prune_state() -> None:
         now = time.monotonic()
@@ -120,20 +169,16 @@ def create_admin_router(
             prompts.pop(k, None)
         for k in [k for k, v in ann_drafts.items() if now - v.created_at > CONFIRM_TTL]:
             ann_drafts.pop(k, None)
-        for d in (prompts, last_list_cb, ann_drafts):
+        for k in [k for k, ts in seen_cb_ids.items() if now - ts > CONFIRM_TTL]:
+            seen_cb_ids.pop(k, None)
+        for d in (prompts, last_list_cb, ann_drafts, seen_cb_ids):
             while len(d) > MAX_STATE_ENTRIES:
                 d.popitem(last=False)
 
     def prune_tokens(owner_id: int | None = None) -> None:
-        now = time.monotonic()
-        for k in [k for k, v in settle_tokens.items() if now - v.created_at > CONFIRM_TTL]:
-            settle_tokens.pop(k, None)
-        if owner_id is not None:
-            owner_keys = [k for k, v in settle_tokens.items() if v.owner_id == owner_id]
-            for k in owner_keys[: max(0, len(owner_keys) - (MAX_TOKENS_PER_OWNER - 1))]:
-                settle_tokens.pop(k, None)
-        while len(settle_tokens) > MAX_TOKENS:
-            settle_tokens.popitem(last=False)
+        _prune_token_dict(settle_tokens, owner_id)
+        _prune_token_dict(pay_addr_tokens, owner_id)
+        _prune_token_dict(adjust_tokens, owner_id)
 
     def get_active_prompt(owner_id: int) -> PendingPrompt | None:
         prompt = prompts.get(owner_id)
@@ -144,8 +189,13 @@ def create_admin_router(
             return None
         return prompt
 
-    def render_home(owner_id: int) -> tuple[str, InlineKeyboardMarkup]:
-        return render_home_view(repo.get_dashboard(owner_id, tz_offset), repo.currency_unit)
+    async def render_home(owner_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        stats = await asyncio.to_thread(repo.get_dashboard, owner_id, tz_offset)
+        return render_home_view(stats, repo.currency_unit)
+
+    async def render_settings(owner_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        stats = await asyncio.to_thread(repo.get_dashboard, owner_id, tz_offset)
+        return render_settings_view(stats, is_admin=is_sys_admin(owner_id))
 
     def render_contact_card(owner_id: int, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
         c = repo.get_contact(owner_id, chat_id)
@@ -216,7 +266,7 @@ def create_admin_router(
             await message.answer("请先在 Telegram Business 设置中连接本机器人，再发送 /start 进入财务总控台。")
             return
         prompts.pop(message.from_user.id, None)
-        text, kb = render_home(message.from_user.id)
+        text, kb = await render_home(message.from_user.id)
         await send_html(message, text, kb)
 
     @router.message(F.chat.type == ChatType.PRIVATE, F.photo)
@@ -284,7 +334,7 @@ def create_admin_router(
                 await message.answer("通知正文不能为空，且不能超过 2000 字符，请重新输入。")
                 return
             prompts.pop(owner_id, None)
-            targets = repo.select_announcement_targets(owner_id, prompt.extra)
+            targets = await asyncio.to_thread(repo.select_announcement_targets, owner_id, prompt.extra)
             if not targets:
                 await message.answer("该范围内没有可发送的客户。")
                 return
@@ -315,13 +365,45 @@ def create_admin_router(
             return
 
         if prompt.kind == "pay_addr":
-            if len(raw) < 12 or len(raw) > 128 or any(ch.isspace() for ch in raw):
-                await message.answer("地址格式不正确（需 12~128 位且不能含空格），请重新发送：")
+            cur_prof = repo.get_payment_profile(owner_id)
+            network = cur_prof.network if cur_prof else "TRC20"
+            valid, err_msg = validate_payment_address(raw, network)
+            if not valid:
+                await message.answer(f"收款地址校验失败：{err_msg}，请重新发送：")
                 return
             prompts.pop(owner_id, None)
-            profile = repo.upsert_payment_profile(owner_id, address=raw)
-            text, kb = render_payment_settings_view(profile)
-            await send_html(message, f"<p><i>已更新收款地址</i></p>{text}", kb)
+            old_addr = cur_prof.address.strip() if cur_prof else ""
+            had_photo = bool(cur_prof and cur_prof.photo_file_id)
+            prune_tokens(owner_id)
+            tok = secrets.token_hex(6)
+            pay_addr_tokens[tok] = PayAddrToken(
+                owner_id=owner_id,
+                network=network,
+                new_address=raw,
+                old_address=old_addr,
+                had_photo=had_photo,
+                created_at=time.monotonic(),
+            )
+            head, mid, tail = address_checksum_parts(raw)
+            rows_html = (
+                f"<tr><td><b>网络</b></td><td><code>{esc(network)}</code></td></tr>"
+                f"<tr><td><b>原地址</b></td><td>{f'<code>{esc(old_addr)}</code>' if old_addr else '<i>未设置</i>'}</td></tr>"
+                f"<tr><td><b>新地址</b></td><td><u><b><code>{esc(raw)}</code></b></u></td></tr>"
+                f"<tr><td><b>核对码</b></td><td><code>{esc(head)}</code> / <code>{esc(mid)}</code> / <code>{esc(tail)}</code></td></tr>"
+            )
+            warn_photo = (
+                "<p><b>⚠️ 检测到已上传旧收款截图</b>：确认修改地址后将自动清除旧截图，避免旧二维码与新地址不一致，请随后重新上传对应截图。</p>"
+                if (had_photo and old_addr != raw)
+                else ""
+            )
+            confirm_text = (
+                f"<h3>{tg_emoji(WARN)} 确认更新收款地址 · 5 分钟内有效</h3>"
+                f"<table>{rows_html}</table>{warn_photo}"
+            )
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[btn_danger("确认更新地址", f"pay:addr_ok:{tok}", icon=OK), btn("取消", "pay:menu", icon=NO)]]
+            )
+            await send_html(message, confirm_text, kb)
             return
 
         if prompt.kind == "pay_note":
@@ -341,7 +423,9 @@ def create_admin_router(
             mode = ":".join(parts[1:-1])
             prune_state()
             last_list_cb[owner_id] = f"lst:{mode}:{page}"
-            items, total, sum_bal = repo.list_contacts(owner_id, mode, limit=PAGE_SIZE, offset=page * PAGE_SIZE, tz_offset_hours=tz_offset)
+            items, total, sum_bal = await asyncio.to_thread(
+                repo.list_contacts, owner_id, mode, PAGE_SIZE, page * PAGE_SIZE, tz_offset
+            )
             text, kb = render_contact_list_view(items, total, mode, page, PAGE_SIZE, repo.currency_unit, sum_bal)
             await safe_edit(cb, text, kb)
             return True
@@ -397,21 +481,24 @@ def create_admin_router(
         if act == "adj" and len(parts) == 2:
             cid = int(parts[1])
             prune_state()
+            prune_tokens(owner_id)
             prompts[owner_id] = PendingPrompt(kind="adjust", target_chat_id=cid)
+            adj_tok = secrets.token_hex(6)
+            adjust_tokens[adj_tok] = AdjustToken(owner_id=owner_id, chat_id=cid, created_at=time.monotonic())
             await safe_edit(
                 cb,
                 f"{tg_emoji(EDIT)} <b>后台调账</b>\n\n<blockquote>点击下方快捷金额，或直接发送调账金额与备注（如 <code>+50 补差</code> / <code>-20 扣费</code>；仅内部记账不发客户回执）：</blockquote>",
                 InlineKeyboardMarkup(
                     inline_keyboard=[
                         [
-                            btn_success("+10", f"qadj:{cid}:100"),
-                            btn_success("+50", f"qadj:{cid}:500"),
-                            btn_success("+100", f"qadj:{cid}:1000"),
+                            btn_success("+10", f"qadj:{adj_tok}:100"),
+                            btn_success("+50", f"qadj:{adj_tok}:500"),
+                            btn_success("+100", f"qadj:{adj_tok}:1000"),
                         ],
                         [
-                            btn_danger("-10", f"qadj:{cid}:-100"),
-                            btn_danger("-50", f"qadj:{cid}:-500"),
-                            btn_danger("-100", f"qadj:{cid}:-1000"),
+                            btn_danger("-10", f"qadj:{adj_tok}:-100"),
+                            btn_danger("-50", f"qadj:{adj_tok}:-500"),
+                            btn_danger("-100", f"qadj:{adj_tok}:-1000"),
                         ],
                         [btn("取消", f"ct:{cid}", icon=NO)],
                     ]
@@ -420,7 +507,12 @@ def create_admin_router(
             return True
 
         if act == "qadj" and len(parts) == 3:
-            cid = int(parts[1])
+            prune_tokens()
+            tok_item = adjust_tokens.pop(parts[1], None)
+            if not tok_item or tok_item.owner_id != owner_id:
+                await cb.answer("快捷调账按钮已使用或过期，请重新进入", show_alert=True)
+                return True
+            cid = tok_item.chat_id
             delta = int(parts[2])
             if delta == 0:
                 await cb.answer("无效金额", show_alert=True)
@@ -498,7 +590,7 @@ def create_admin_router(
     async def handle_settings_cb(cb: CallbackQuery, owner_id: int, act: str, parts: list[str]) -> bool:
         nonlocal last_backup_at
         if act == "rep" and len(parts) == 2 and parts[1] in ("today", "week", "month", "all"):
-            rep = repo.get_financial_report(owner_id, parts[1], tz_offset)  # type: ignore[arg-type]
+            rep = await asyncio.to_thread(repo.get_financial_report, owner_id, parts[1], tz_offset)  # type: ignore[arg-type]
             text, kb = render_report_view(rep, repo.currency_unit)
             await safe_edit(cb, text, kb)
             return True
@@ -506,22 +598,26 @@ def create_admin_router(
         if act == "cfg" and len(parts) == 2:
             sub = parts[1]
             if sub == "menu":
-                text, kb = render_settings_view(repo.get_dashboard(owner_id, tz_offset), is_admin=is_sys_admin(owner_id))
+                text, kb = await render_settings(owner_id)
                 await safe_edit(cb, text, kb)
                 return True
             if sub == "pin":
                 val = repo.toggle_auto_pin(owner_id)
                 await cb.answer(f"自动置顶已{'开启' if val else '关闭'}")
-                text, kb = render_settings_view(repo.get_dashboard(owner_id, tz_offset), is_admin=is_sys_admin(owner_id))
+                text, kb = await render_settings(owner_id)
                 await safe_edit(cb, text, kb, answer=False)
                 return True
             if sub == "health":
                 if not is_sys_admin(owner_id):
                     await cb.answer("无权执行系统维护操作", show_alert=True)
                     return True
-                ok, fk = await asyncio.to_thread(repo.health_check)
-                msg = "数据库体检通过（quick_check=ok，外键错误=0）" if (ok and fk == 0) else f"体检异常（ok={ok}, fk={fk}）"
-                await cb.answer(msg, show_alert=True)
+                ok, fk, issues = await asyncio.to_thread(repo.health_check_detailed)
+                if ok and fk == 0 and not issues:
+                    msg = "数据库体检通过（quick_check=ok，外键=0，账务一致）"
+                else:
+                    brief = f"；首条：{issues[0][:60]}" if issues else ""
+                    msg = f"体检异常（ok={ok}, fk={fk}, 账务异常={len(issues)}{brief}）"
+                await cb.answer(msg[:195], show_alert=True)
                 return True
             if sub == "backup":
                 if not is_sys_admin(owner_id):
@@ -534,11 +630,12 @@ def create_admin_router(
                 ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                 dest = backup_dir / f"jzbot-hot-{ts}.db"
                 try:
-                    await asyncio.to_thread(repo.hot_backup, dest)
+                    await asyncio.to_thread(repo.hot_backup, dest, mirror_dir=backup_mirror_dir, verify=True)
                     last_backup_at = time.monotonic()
-                    for old in sorted(backup_dir.glob("jzbot-hot-*.db"))[:-10]:
-                        old.unlink(missing_ok=True)
-                    await cb.answer(f"热备份完成：{dest.name}", show_alert=True)
+                    prune_backup_files(backup_dir, "jzbot-hot-*.db", backup_keep)
+                    if backup_mirror_dir is not None:
+                        prune_backup_files(backup_mirror_dir, "jzbot-hot-*.db", backup_keep)
+                    await cb.answer(f"热备份完成并校验通过：{dest.name}", show_alert=True)
                 except Exception as exc:
                     logger.exception("Hot backup failed")
                     await cb.answer(f"备份失败：{exc}", show_alert=True)
@@ -556,7 +653,7 @@ def create_admin_router(
             if cnt:
                 receipts.wake()
             await cb.answer(f"已触发立即重试（{cnt} 条）" if cnt else "当前无待发回执")
-            text, kb = render_settings_view(repo.get_dashboard(owner_id, tz_offset), is_admin=is_sys_admin(owner_id))
+            text, kb = await render_settings(owner_id)
             await safe_edit(cb, text, kb, answer=False)
             return True
 
@@ -607,16 +704,17 @@ def create_admin_router(
             )
             return True
         if sub == "confirm":
-            draft = ann_drafts.get(owner_id)
+            draft = ann_drafts.pop(owner_id, None)
             if not draft or (time.monotonic() - draft.created_at > CONFIRM_TTL):
                 await cb.answer("预览已过期，请重新发起", show_alert=True)
                 return True
             try:
-                ann_id = repo.create_announcement(owner_id, draft.target_label, draft.body_text, draft.chat_ids)
+                ann_id = await asyncio.to_thread(
+                    repo.create_announcement, owner_id, draft.target_label, draft.body_text, draft.chat_ids
+                )
             except RuntimeError:
                 await cb.answer("已有进行中的通知任务", show_alert=True)
                 return True
-            ann_drafts.pop(owner_id, None)
             announcer.wake()
             await cb.answer("通知已启动")
             text, kb = render_announce_status_view(ann_id, "running", draft.target_label, repo.get_announcement_counts(ann_id))
@@ -653,9 +751,28 @@ def create_admin_router(
             prompts[owner_id] = PendingPrompt(kind="pay_addr")
             await safe_edit(
                 cb,
-                f"{tg_emoji(PAY)} <b>设置收款地址</b>\n\n<blockquote>请直接发送您的 TRC20 主收款地址（系统会自动截取前/中/尾四位核对码）：</blockquote>",
+                f"{tg_emoji(PAY)} <b>设置收款地址</b>\n\n<blockquote>请直接发送您的 TRC20 主收款地址（系统将自动验证格式与校验和，并在保存前二次确认）：</blockquote>",
                 InlineKeyboardMarkup(inline_keyboard=[[btn("取消", "pay:menu", icon=NO)]]),
             )
+            return True
+        if sub == "addr_ok" and len(parts) == 3:
+            prune_tokens()
+            tok_item = pay_addr_tokens.pop(parts[2], None)
+            if not tok_item or tok_item.owner_id != owner_id:
+                await cb.answer("地址确认已过期或无效，请重新提交", show_alert=True)
+                return True
+            before_prof = repo.get_payment_profile(owner_id)
+            had_photo_before = bool(before_prof and before_prof.photo_file_id)
+            profile = repo.upsert_payment_profile(owner_id, address=tok_item.new_address)
+            photo_cleared = had_photo_before and not profile.photo_file_id
+            notice = (
+                "已更新收款地址；因地址变更已自动清除原截图，请重新上传新二维码截图"
+                if photo_cleared
+                else "已更新收款地址"
+            )
+            await cb.answer(notice, show_alert=photo_cleared)
+            text, kb = render_payment_settings_view(profile)
+            await safe_edit(cb, f"<p><i>{esc(notice)}</i></p>{text}", kb, answer=False)
             return True
         if sub == "photo":
             prune_state()
@@ -736,25 +853,32 @@ def create_admin_router(
             await cb.answer("无权操作", show_alert=True)
             return
 
-        parts = cb.data.split(":")
-        act = parts[0]
-        prompts.pop(owner_id, None)
+        async with get_owner_lock(owner_id):
+            prune_state()
+            if cb.id in seen_cb_ids:
+                await cb.answer("操作已处理，请勿重复点击")
+                return
+            seen_cb_ids[cb.id] = time.monotonic()
 
-        try:
-            if act == "home":
-                text, kb = render_home(owner_id)
-                await safe_edit(cb, text, kb)
-                return
-            if await handle_contact_cb(cb, bot, owner_id, act, parts):
-                return
-            if await handle_settings_cb(cb, owner_id, act, parts):
-                return
-            if act == "ann" and len(parts) >= 2 and await handle_announce_cb(cb, owner_id, parts):
-                return
-            if act == "pay" and len(parts) >= 2 and await handle_payment_cb(cb, bot, owner_id, parts):
-                return
-            await cb.answer("未知操作")
-        except ValueError:
-            await cb.answer("参数无效", show_alert=True)
+            parts = cb.data.split(":")
+            act = parts[0]
+            prompts.pop(owner_id, None)
+
+            try:
+                if act == "home":
+                    text, kb = await render_home(owner_id)
+                    await safe_edit(cb, text, kb)
+                    return
+                if await handle_contact_cb(cb, bot, owner_id, act, parts):
+                    return
+                if await handle_settings_cb(cb, owner_id, act, parts):
+                    return
+                if act == "ann" and len(parts) >= 2 and await handle_announce_cb(cb, owner_id, parts):
+                    return
+                if act == "pay" and len(parts) >= 2 and await handle_payment_cb(cb, bot, owner_id, parts):
+                    return
+                await cb.answer("未知操作")
+            except ValueError:
+                await cb.answer("参数无效", show_alert=True)
 
     return router

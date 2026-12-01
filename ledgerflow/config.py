@@ -20,6 +20,9 @@ class AppConfig:
     tz_offset_hours: int = 8
     currency_unit: str = "USDT"
     admin_ids: frozenset[int] = frozenset()
+    backup_mirror_dir: Path | None = None
+    auto_backup_hours: int = 24
+    backup_keep: int = 10
 
     @classmethod
     def load(cls) -> AppConfig:
@@ -55,6 +58,10 @@ class AppConfig:
         log_path = Path(log_raw).expanduser().resolve() if log_raw else db_path.parent / "ledgerflow.log"
         backup_raw = read_key("LEDGERFLOW_BACKUP_DIR")
         backup_dir = Path(backup_raw).expanduser().resolve() if backup_raw else db_path.parent / "backups"
+        mirror_raw = read_key("LEDGERFLOW_BACKUP_MIRROR_DIR")
+        backup_mirror_dir = Path(mirror_raw).expanduser().resolve() if mirror_raw else None
+        auto_backup_hours = max(0, int(read_key("LEDGERFLOW_AUTO_BACKUP_HOURS", "24")))
+        backup_keep = max(1, int(read_key("LEDGERFLOW_BACKUP_KEEP", "10")))
         tz_offset = int(read_key("LEDGERFLOW_TZ_OFFSET", "8"))
         currency = read_key("LEDGERFLOW_CURRENCY", "USDT") or "USDT"
         admin_raw = read_key("LEDGERFLOW_ADMIN_IDS")
@@ -72,6 +79,9 @@ class AppConfig:
             tz_offset_hours=tz_offset,
             currency_unit=currency,
             admin_ids=admin_ids,
+            backup_mirror_dir=backup_mirror_dir,
+            auto_backup_hours=auto_backup_hours,
+            backup_keep=backup_keep,
         )
 
 
@@ -102,6 +112,11 @@ class ProcessLock:
         fp.truncate()
         fp.write(f"{os.getpid()}\n")
         fp.flush()
+        if os.name == "posix":
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
         self._handle = fp
 
     def release(self) -> None:

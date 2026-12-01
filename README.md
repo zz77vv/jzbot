@@ -18,15 +18,36 @@
 
 ## 无损数据迁移
 
-支持从旧版 V2 `ledger.db` 或 V4 `jzbot.db` **只读迁移**到全新的 `ledgerflow.db`，并自动逐客户核对余额与流水总数：
+支持从旧版 **V4 `jzbot.db`** 只读迁移到全新的 `ledgerflow.db`，严格校验旧交易类型与回执状态白名单，并自动逐客户独立重放流水核对余额、累计收支与流水笔数：
 
 ```bash
-python tools/migrate.py /path/to/old.db /path/to/ledgerflow.db
+python tools/migrate.py /path/to/old_v4.db /path/to/ledgerflow.db
 ```
+
+## 环境配置与运维
+
+关键环境变量（也可写入权限为 `0600` 的 `LEDGERFLOW_CONFIG` JSON 文件）：
+
+* `LEDGERFLOW_TOKEN`（必填）：Telegram Bot Token
+* `LEDGERFLOW_ADMIN_IDS`（强烈建议设置）：逗号分隔的系统管理员 Telegram UID；**留空时默认拒绝**热备份与全局体检等系统维护操作
+* `LEDGERFLOW_DB_PATH`：SQLite 数据库路径（默认 `ledgerflow.db`，支持 `ledgerflow-1.0 -> 1.1` 自动无损升级）
+* `LEDGERFLOW_BACKUP_DIR` / `LEDGERFLOW_BACKUP_MIRROR_DIR`：本地热备份目录与可选异地/挂载盘镜像目录
+* `LEDGERFLOW_AUTO_BACKUP_HOURS` / `LEDGERFLOW_BACKUP_KEEP`：自动定时热备份周期（默认 `24` 小时，`0` 关闭）与保留份数（默认 `10`）
+
+### 备份校验与恢复
+
+热备份自动先写临时文件并校验 `quick_check`、外键与 schema 版本，通过后再原子落盘。手动校验任意备份文件：
+
+```bash
+python -c "from pathlib import Path; from ledgerflow.consistency import verify_sqlite_backup; print(verify_sqlite_backup(Path('backups/jzbot-hot-xxx.db')))"
+```
+
+恢复时先停止服务、备份当前 `.db`/`.db-wal`/`.db-shm`，将校验通过的备份覆盖主库并确保 `chmod 600`，再启动服务。
 
 ## 运行与测试
 
 ```bash
-python -m pytest -q
+python -m pip install -r requirements-dev.txt
+python -m pytest -v
 python -m ledgerflow
 ```

@@ -1,13 +1,19 @@
 """Tests for LedgerFlow domain parser, formatting, and HTML receipts."""
 
+import pytest
+
 from ledgerflow.domain import (
+    MAX_SAFE_TENTHS,
     address_checksum_parts,
     build_payment_card_html,
     build_receipt_html,
+    check_safe_tenths,
     fmt_money,
     fmt_num,
     is_excess_decimal_tx,
+    mask_secret,
     parse_chat_intent,
+    validate_payment_address,
 )
 
 
@@ -96,3 +102,50 @@ def test_payment_card_formatting():
 
     card_plain = build_payment_card_html(address=addr)
     assert "本次待结" not in card_plain
+
+
+def test_validate_payment_address_trc20_and_evm():
+    # 合法 TRC20（Base58Check 校验和通过）
+    ok, err = validate_payment_address("TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd", "TRC20")
+    assert ok and err == ""
+    ok2, _ = validate_payment_address("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", "TRC20")
+    assert ok2
+
+    # 篡改最后一位导致校验和失败
+    bad_cs, err_cs = validate_payment_address("TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQe", "TRC20")
+    assert not bad_cs and "校验和" in err_cs
+
+    # 长度/前缀/空格/非法字符失败
+    for bad in ("T123456789012", "AJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd", "TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQ0", "TJE9CusUhfhKdPrCa5z1HfVJRWegG38L Qd"):
+        ok_b, _ = validate_payment_address(bad, "TRC20")
+        assert not ok_b
+
+    # EVM 地址校验
+    assert validate_payment_address("0x742d35Cc6634C0532925a3b844Bc454e4438f44e", "ERC20")[0]
+    assert not validate_payment_address("0x1234", "ERC20")[0]
+
+
+def test_parse_rejects_multiline_and_phone_numbers():
+    # 多行聊天文本不得误触发记账或小数提醒
+    assert parse_chat_intent("+100\n第二行内容") is None
+    assert parse_chat_intent("+86 货款\r\n附言") is None
+    assert is_excess_decimal_tx("+10.25\n普通聊天") is False
+
+    # 常见国际手机号不得误触发入账
+    assert parse_chat_intent("+86 13800138000") is None
+    assert parse_chat_intent("+1 415-555-0100") is None
+    assert parse_chat_intent("+852 9123 4567") is None
+
+    # 正常快捷记账仍完全可用
+    p = parse_chat_intent("+86 货款")
+    assert p and p.kind == "in" and p.amount_tenths == 860 and p.note == "货款"
+    p_short = parse_chat_intent("+100 1234")
+    assert p_short and p_short.kind == "in" and p_short.amount_tenths == 1000 and p_short.note == "1234"
+
+
+def test_mask_secret_and_safe_tenths():
+    assert mask_secret("biz_conn_1234567890") == "biz_...7890"
+    assert mask_secret("short") == "*****"
+    check_safe_tenths(0, MAX_SAFE_TENTHS, -MAX_SAFE_TENTHS)
+    with pytest.raises(OverflowError):
+        check_safe_tenths(MAX_SAFE_TENTHS + 1)

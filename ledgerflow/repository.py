@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -11,10 +12,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, Literal
 
+from ledgerflow.consistency import audit_ledger_consistency, verify_sqlite_backup
 from ledgerflow.database import open_database
 from ledgerflow.domain import (
-    MAX_SAFE_TENTHS,
+    address_checksum_parts,
     build_receipt_html,
+    check_safe_tenths,
     period_start_utc,
     utc_now_iso,
 )
@@ -88,6 +91,9 @@ class ReceiptItem:
     created_at: str
     sent_at: str | None
     last_error: str | None
+    journal_id: int | None = None
+    tg_sent_msg_id: int | None = None
+    updated_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -126,6 +132,7 @@ class FinancialReport:
     active_contacts: int
     top_positive: list[Contact]
     top_debt: list[Contact]
+    cross_period_void_net: int = 0
 
 
 @dataclass(frozen=True)
@@ -229,6 +236,7 @@ def _row_journal(r: sqlite3.Row) -> JournalEntry:
 
 
 def _row_receipt(r: sqlite3.Row) -> ReceiptItem:
+    keys = set(r.keys())
     return ReceiptItem(
         id=int(r["id"]),
         owner_id=int(r["owner_id"]),
@@ -244,6 +252,9 @@ def _row_receipt(r: sqlite3.Row) -> ReceiptItem:
         created_at=str(r["created_at"]),
         sent_at=r["sent_at"],
         last_error=r["last_error"],
+        journal_id=int(r["journal_id"]) if ("journal_id" in keys and r["journal_id"] is not None) else None,
+        tg_sent_msg_id=int(r["tg_sent_msg_id"]) if ("tg_sent_msg_id" in keys and r["tg_sent_msg_id"] is not None) else None,
+        updated_at=str(r["updated_at"]) if ("updated_at" in keys and r["updated_at"] is not None) else "",
     )
 
 
@@ -266,24 +277,68 @@ class LedgerRepository:
             fk = len(self._conn.execute("PRAGMA foreign_key_check").fetchall())
             return (qc == "ok", fk)
 
-    def hot_backup(self, dest_path: Path) -> Path:
+    def audit_consistency(self) -> list[str]:
+        """只读核验全部客户账务与流水一致性，发现异常绝不修改财务数据。"""
+        with self._lock:
+            return audit_ledger_consistency(self._conn)
+
+    def health_check_detailed(self) -> tuple[bool, int, list[str]]:
+        """完整数据库体检：SQLite quick_check + 外键校验 + 全量账务一致性核验。"""
+        with self._lock:
+            qc = self._conn.execute("PRAGMA quick_check").fetchone()[0]
+            fk = len(self._conn.execute("PRAGMA foreign_key_check").fetchall())
+            issues = audit_ledger_consistency(self._conn)
+            return (qc == "ok", fk, issues)
+
+    def hot_backup(self, dest_path: Path, *, mirror_dir: Path | None = None, verify: bool = True) -> Path:
+        """原子在线热备份：先写入临时文件并校验物理完整性，通过后再原子落盘及可选镜像复制。"""
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         if os.name == "posix":
             try:
                 os.chmod(dest_path.parent, 0o700)
             except OSError:
                 pass
-        with self._lock:
-            dst = sqlite3.connect(str(dest_path))
-            try:
-                self._conn.backup(dst)
-            finally:
-                dst.close()
-        if os.name == "posix":
-            try:
-                os.chmod(dest_path, 0o600)
-            except OSError:
-                pass
+        tmp_path = dest_path.with_name(f"{dest_path.name}.tmp")
+        try:
+            with self._lock:
+                dst = sqlite3.connect(str(tmp_path))
+                try:
+                    self._conn.backup(dst)
+                finally:
+                    dst.close()
+            if verify:
+                ok, fk, _ = verify_sqlite_backup(tmp_path)
+                if not ok or fk != 0:
+                    raise RuntimeError(f"Backup verification failed (quick_check={ok}, fk_errors={fk})")
+            os.replace(tmp_path, dest_path)
+            if os.name == "posix":
+                try:
+                    os.chmod(dest_path, 0o600)
+                except OSError:
+                    pass
+            if mirror_dir is not None:
+                mirror_dir.mkdir(parents=True, exist_ok=True)
+                if os.name == "posix":
+                    try:
+                        os.chmod(mirror_dir, 0o700)
+                    except OSError:
+                        pass
+                mirror_tmp = mirror_dir / f"{dest_path.name}.tmp"
+                mirror_dst = mirror_dir / dest_path.name
+                try:
+                    shutil.copy2(dest_path, mirror_tmp)
+                    os.replace(mirror_tmp, mirror_dst)
+                    if os.name == "posix":
+                        try:
+                            os.chmod(mirror_dst, 0o600)
+                        except OSError:
+                            pass
+                except BaseException:
+                    mirror_tmp.unlink(missing_ok=True)
+                    raise
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return dest_path
 
     @contextmanager
@@ -449,8 +504,7 @@ class LedgerRepository:
                 tin += amount_tenths
             else:
                 tout += amount_tenths
-            if abs(after) > MAX_SAFE_TENTHS or tin > MAX_SAFE_TENTHS or tout > MAX_SAFE_TENTHS:
-                raise OverflowError("Ledger value exceeds safe INT64 bounds")
+            check_safe_tenths(amount_tenths, after, tin, tout)
 
             conn.execute(
                 """
@@ -503,11 +557,12 @@ class LedgerRepository:
                 """
                 INSERT INTO receipts(
                     owner_id, chat_id, tg_msg_id, link_id, html_text,
-                    reply_msg_id, should_pin, status, attempts, next_try_at, created_at
+                    reply_msg_id, should_pin, status, attempts, next_try_at,
+                    created_at, journal_id, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
                 """,
-                (owner_id, chat_id, tg_msg_id, link_id, html_text, tg_msg_id, should_pin, now, now),
+                (owner_id, chat_id, tg_msg_id, link_id, html_text, tg_msg_id, should_pin, now, now, jid, now),
             )
             return PostResult(True, False, jid, before, after, int(rcur.lastrowid))
 
@@ -574,6 +629,7 @@ class LedgerRepository:
                     tin = max(0, tin - adj_delta)
                 elif adj_delta < 0:
                     tout = max(0, tout - (-adj_delta))
+            check_safe_tenths(rev_delta, after, tin, tout)
 
             note = f"撤销 #{target['id']}"
             jcur = conn.execute(
@@ -623,11 +679,12 @@ class LedgerRepository:
                     """
                     INSERT INTO receipts(
                         owner_id, chat_id, tg_msg_id, link_id, html_text,
-                        reply_msg_id, should_pin, status, attempts, next_try_at, created_at
+                        reply_msg_id, should_pin, status, attempts, next_try_at,
+                        created_at, journal_id, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
                     """,
-                    (owner_id, chat_id, tg_msg_id, link_id, html_text, tg_msg_id, should_pin, now, now),
+                    (owner_id, chat_id, tg_msg_id, link_id, html_text, tg_msg_id, should_pin, now, now, void_id, now),
                 )
                 receipt_id = int(rcur.lastrowid)
 
@@ -659,14 +716,38 @@ class LedgerRepository:
                 "SELECT has_ledger, balance_tenths, tx_count FROM contacts WHERE owner_id = ? AND chat_id = ?",
                 (owner_id, chat_id),
             ).fetchone()
-            before = int(c["balance_tenths"]) if (c and c["has_ledger"]) else 0
-            cnt = int(c["tx_count"]) if (c and c["has_ledger"]) else 0
+            has_ledger = bool(c and c["has_ledger"])
+            before = int(c["balance_tenths"]) if has_ledger else 0
+            cnt = int(c["tx_count"]) if has_ledger else 0
+            check_safe_tenths(before)
 
-            if expected_balance is not None and (not c or not c["has_ledger"] or before != expected_balance or cnt != expected_tx_count):
+            if expected_balance is not None and (not has_ledger or before != expected_balance or cnt != expected_tx_count):
                 return PostResult(False, False, None, before, before, None, "stale")
 
+            # 零余额时若存在未封账的历史有效流水，同样写入 0 额 settle 流水作为不可跨越的撤销边界
+            needs_zero_boundary = False
+            if has_ledger and before == 0:
+                needs_zero_boundary = (
+                    conn.execute(
+                        """
+                        SELECT 1 FROM journal
+                        WHERE owner_id = ? AND chat_id = ?
+                          AND kind IN ('in', 'out', 'adjust')
+                          AND voided_by_id IS NULL
+                          AND id > COALESCE((
+                              SELECT MAX(id) FROM journal
+                              WHERE owner_id = ? AND chat_id = ? AND kind = 'settle'
+                          ), 0)
+                        LIMIT 1
+                        """,
+                        (owner_id, chat_id, owner_id, chat_id),
+                    ).fetchone()
+                    is not None
+                )
+
             jid: int | None = None
-            if before != 0:
+            wrote_settle = before != 0 or needs_zero_boundary
+            if wrote_settle:
                 jcur = conn.execute(
                     """
                     INSERT INTO journal(
@@ -706,16 +787,17 @@ class LedgerRepository:
                     """
                     INSERT INTO receipts(
                         owner_id, chat_id, tg_msg_id, link_id, html_text,
-                        reply_msg_id, should_pin, status, attempts, next_try_at, created_at
+                        reply_msg_id, should_pin, status, attempts, next_try_at,
+                        created_at, journal_id, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
                     """,
-                    (owner_id, chat_id, tg_msg_id, link_id, html_text, tg_msg_id, should_pin, now, now),
+                    (owner_id, chat_id, tg_msg_id, link_id, html_text, tg_msg_id, should_pin, now, now, jid, now),
                 )
                 receipt_id = int(rcur.lastrowid)
                 return PostResult(True, False, jid, before, 0, receipt_id)
 
-            return PostResult(before != 0, False, jid, before, 0, None, "noop" if before == 0 else "")
+            return PostResult(wrote_settle, False, jid, before, 0, None, "noop" if not wrote_settle else "")
 
     def admin_adjust(self, *, owner_id: int, chat_id: int, delta_tenths: int, note: str) -> PostResult:
         if delta_tenths == 0:
@@ -732,8 +814,7 @@ class LedgerRepository:
             after = before + delta_tenths
             tin = int(c["total_in_tenths"]) + (delta_tenths if delta_tenths > 0 else 0)
             tout = int(c["total_out_tenths"]) + (-delta_tenths if delta_tenths < 0 else 0)
-            if abs(after) > MAX_SAFE_TENTHS or tin > MAX_SAFE_TENTHS or tout > MAX_SAFE_TENTHS:
-                raise OverflowError("Adjustment exceeds safe range")
+            check_safe_tenths(delta_tenths, after, tin, tout)
 
             jcur = conn.execute(
                 """
@@ -809,6 +890,87 @@ class LedgerRepository:
             ).fetchall()
             return ([_row_journal(r) for r in rows], total)
 
+    def _calc_period_flow(
+        self,
+        owner_id: int,
+        since_utc: str | None,
+        until_utc: str | None = None,
+    ) -> tuple[int, int, int, int, int]:
+        """按严格会计期间口径统计周期收支，返回 (total_in, total_out, cross_period_void_net, tx_count, active_contacts)。
+
+        统计口径说明：
+        1. 正常入账/出账/调账（in/out/adjust）：若未在本周期内被撤销（含历史周期中在未来周期才被撤销的记录），计入当期收支；
+           同周期内被撤销的记录相互抵消，不虚增当期收支。
+        2. 跨周期冲正（void）：原流水早于本周期（ref.created_at < since_utc）、撤销发生在本周期内的记录，
+           不篡改历史周期报表，而是计入本周期的 cross_period_void_net 并体现在当期净流中，确保跨周期净流加总守恒。
+        3. 清账（settle）：属于账面结清操作，不计入经营收支。
+        """
+        conds = ["j.owner_id = ?", "j.kind IN ('in', 'out', 'adjust')"]
+        params: list[object] = [owner_id]
+        if since_utc is not None:
+            conds.append("j.created_at >= ?")
+            params.append(since_utc)
+        if until_utc is not None:
+            conds.append("j.created_at < ?")
+            params.append(until_utc)
+            # 历史周期中，只有同周期内（v.created_at < until_utc）发生的撤销才抵消；之后周期的撤销不篡改历史
+            conds.append("(j.voided_by_id IS NULL OR v.created_at >= ?)")
+            params.append(until_utc)
+        else:
+            conds.append("j.voided_by_id IS NULL")
+
+        where_sql = " AND ".join(conds)
+        main_row = self._conn.execute(
+            f"""
+            SELECT
+                safe_sum(CASE WHEN j.delta_tenths > 0 THEN j.delta_tenths ELSE 0 END) AS tin,
+                safe_sum(CASE WHEN j.delta_tenths < 0 THEN -j.delta_tenths ELSE 0 END) AS tout,
+                COUNT(*) AS cnt
+            FROM journal j
+            LEFT JOIN journal v ON v.id = j.voided_by_id
+            WHERE {where_sql}
+            """,
+            params,
+        ).fetchone()
+
+        tin = int(main_row["tin"] or 0)
+        tout = int(main_row["tout"] or 0)
+        tx_cnt = int(main_row["cnt"] or 0)
+
+        active_ids: set[int] = {
+            int(r[0])
+            for r in self._conn.execute(
+                f"SELECT DISTINCT j.chat_id FROM journal j LEFT JOIN journal v ON v.id = j.voided_by_id WHERE {where_sql}",
+                params,
+            ).fetchall()
+        }
+
+        cross_void_net = 0
+        if since_utc is not None:
+            v_conds = ["v.owner_id = ?", "v.kind = 'void'", "v.created_at >= ?", "ref.created_at < ?"]
+            v_params: list[object] = [owner_id, since_utc, since_utc]
+            if until_utc is not None:
+                v_conds.append("v.created_at < ?")
+                v_params.append(until_utc)
+            v_where = " AND ".join(v_conds)
+            v_row = self._conn.execute(
+                f"""
+                SELECT safe_sum(v.delta_tenths) AS vnet
+                FROM journal v
+                JOIN journal ref ON ref.id = v.ref_entry_id
+                WHERE {v_where}
+                """,
+                v_params,
+            ).fetchone()
+            cross_void_net = int(v_row["vnet"] or 0)
+            for r in self._conn.execute(
+                f"SELECT DISTINCT v.chat_id FROM journal v JOIN journal ref ON ref.id = v.ref_entry_id WHERE {v_where}",
+                v_params,
+            ).fetchall():
+                active_ids.add(int(r[0]))
+
+        return (tin, tout, cross_void_net, tx_cnt, len(active_ids))
+
     def get_dashboard(self, owner_id: int, tz_offset_hours: int = 8) -> DashboardStats:
         today_utc = period_start_utc("today", tz_offset_hours)
         with self._lock:
@@ -817,28 +979,22 @@ class LedgerRepository:
                 SELECT
                     COUNT(*) AS total,
                     SUM(CASE WHEN balance_tenths > 0 THEN 1 ELSE 0 END) AS pos_c,
-                    COALESCE(SUM(CASE WHEN balance_tenths > 0 THEN balance_tenths ELSE 0 END), 0) AS pos_s,
+                    safe_sum(CASE WHEN balance_tenths > 0 THEN balance_tenths ELSE 0 END) AS pos_s,
                     SUM(CASE WHEN balance_tenths < 0 THEN 1 ELSE 0 END) AS debt_c,
-                    COALESCE(SUM(CASE WHEN balance_tenths < 0 THEN balance_tenths ELSE 0 END), 0) AS debt_s,
+                    safe_sum(CASE WHEN balance_tenths < 0 THEN balance_tenths ELSE 0 END) AS debt_s,
                     SUM(CASE WHEN balance_tenths = 0 THEN 1 ELSE 0 END) AS zero_c
                 FROM contacts
                 WHERE owner_id = ? AND has_ledger = 1
                 """,
                 (owner_id,),
             ).fetchone()
-            t = self._conn.execute(
-                """
-                SELECT
-                    COALESCE(SUM(CASE WHEN delta_tenths > 0 AND kind IN ('in','adjust') THEN delta_tenths ELSE 0 END), 0) AS tin,
-                    COALESCE(SUM(CASE WHEN delta_tenths < 0 AND kind IN ('out','adjust') THEN -delta_tenths ELSE 0 END), 0) AS tout,
-                    COUNT(*) AS cnt
-                FROM journal
-                WHERE owner_id = ? AND created_at >= ? AND voided_by_id IS NULL
-                  AND kind IN ('in', 'out', 'adjust')
-                """,
-                (owner_id, today_utc),
-            ).fetchone()
-            pend = int(self._conn.execute("SELECT COUNT(*) FROM receipts WHERE owner_id = ? AND status = 'pending'", (owner_id,)).fetchone()[0])
+            today_in, today_out, _, today_cnt, _ = self._calc_period_flow(owner_id, today_utc, None)
+            pend = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM receipts WHERE owner_id = ? AND status IN ('pending', 'uncertain')",
+                    (owner_id,),
+                ).fetchone()[0]
+            )
             acc = self._conn.execute("SELECT auto_pin FROM accounts WHERE owner_id = ?", (owner_id,)).fetchone()
             return DashboardStats(
                 total_contacts=int(s["total"] or 0),
@@ -847,44 +1003,25 @@ class LedgerRepository:
                 debt_count=int(s["debt_c"] or 0),
                 debt_sum=int(s["debt_s"] or 0),
                 zero_count=int(s["zero_c"] or 0),
-                today_in=int(t["tin"] or 0),
-                today_out=int(t["tout"] or 0),
-                today_tx_count=int(t["cnt"] or 0),
+                today_in=today_in,
+                today_out=today_out,
+                today_tx_count=today_cnt,
                 pending_receipts=pend,
                 auto_pin=bool(acc["auto_pin"]) if acc else True,
             )
 
-    def get_financial_report(self, owner_id: int, period: Literal["today", "week", "month", "all"], tz_offset_hours: int = 8) -> FinancialReport:
-        since = period_start_utc(period, tz_offset_hours)
+    def get_financial_report(
+        self,
+        owner_id: int,
+        period: Literal["today", "week", "month", "all"],
+        tz_offset_hours: int = 8,
+        *,
+        since_utc: str | None = None,
+        until_utc: str | None = None,
+    ) -> FinancialReport:
+        since = since_utc if since_utc is not None else period_start_utc(period, tz_offset_hours)
         with self._lock:
-            if since:
-                row = self._conn.execute(
-                    """
-                    SELECT
-                        COALESCE(SUM(CASE WHEN delta_tenths > 0 AND kind IN ('in','adjust') THEN delta_tenths ELSE 0 END), 0) AS tin,
-                        COALESCE(SUM(CASE WHEN delta_tenths < 0 AND kind IN ('out','adjust') THEN -delta_tenths ELSE 0 END), 0) AS tout,
-                        COUNT(*) AS cnt,
-                        COUNT(DISTINCT chat_id) AS active_c
-                    FROM journal
-                    WHERE owner_id = ? AND created_at >= ? AND voided_by_id IS NULL
-                      AND kind IN ('in', 'out', 'adjust')
-                    """,
-                    (owner_id, since),
-                ).fetchone()
-            else:
-                row = self._conn.execute(
-                    """
-                    SELECT
-                        COALESCE(SUM(CASE WHEN delta_tenths > 0 AND kind IN ('in','adjust') THEN delta_tenths ELSE 0 END), 0) AS tin,
-                        COALESCE(SUM(CASE WHEN delta_tenths < 0 AND kind IN ('out','adjust') THEN -delta_tenths ELSE 0 END), 0) AS tout,
-                        COUNT(*) AS cnt,
-                        COUNT(DISTINCT chat_id) AS active_c
-                    FROM journal
-                    WHERE owner_id = ? AND voided_by_id IS NULL
-                      AND kind IN ('in', 'out', 'adjust')
-                    """,
-                    (owner_id,),
-                ).fetchone()
+            tin, tout, cross_void_net, tx_cnt, active_c = self._calc_period_flow(owner_id, since, until_utc)
             top_pos = [
                 _row_contact(r)
                 for r in self._conn.execute(
@@ -899,17 +1036,16 @@ class LedgerRepository:
                     (owner_id,),
                 ).fetchall()
             ]
-            tin = int(row["tin"] or 0)
-            tout = int(row["tout"] or 0)
             return FinancialReport(
                 period=period,
                 total_in=tin,
                 total_out=tout,
-                net_flow=tin - tout,
-                tx_count=int(row["cnt"] or 0),
-                active_contacts=int(row["active_c"] or 0),
+                net_flow=tin - tout + cross_void_net,
+                tx_count=tx_cnt,
+                active_contacts=active_c,
                 top_positive=top_pos,
                 top_debt=top_debt,
+                cross_period_void_net=cross_void_net,
             )
 
     def list_contacts(
@@ -941,11 +1077,11 @@ class LedgerRepository:
 
         with self._lock:
             agg = self._conn.execute(
-                f"SELECT COUNT(*), COALESCE(SUM(balance_tenths), 0) FROM contacts WHERE {where}",
+                f"SELECT COUNT(*), safe_sum(balance_tenths) FROM contacts WHERE {where}",
                 params,
             ).fetchone()
             total = int(agg[0])
-            sum_bal = int(agg[1])
+            sum_bal = int(agg[1] or 0)
             rows = self._conn.execute(
                 f"SELECT * FROM contacts WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
                 (*params, limit, offset),
@@ -967,6 +1103,11 @@ class LedgerRepository:
     # Receipts Outbox
     # ------------------------------------------------------------------
 
+    def get_receipt(self, receipt_id: int) -> ReceiptItem | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            return _row_receipt(r) if r else None
+
     def get_due_receipts(self, limit: int = 20) -> list[ReceiptItem]:
         now = utc_now_iso()
         with self._lock:
@@ -975,6 +1116,47 @@ class LedgerRepository:
                 (now, limit),
             ).fetchall()
             return [_row_receipt(r) for r in rows]
+
+    def claim_due_receipt(self) -> ReceiptItem | None:
+        """原子认领一条到期回执（pending -> sending 并递增 attempts），防止崩溃后静默重复发送。"""
+        now = utc_now_iso()
+        with self._tx() as conn:
+            r = conn.execute(
+                "SELECT * FROM receipts WHERE status = 'pending' AND next_try_at <= ? ORDER BY next_try_at ASC, id ASC LIMIT 1",
+                (now,),
+            ).fetchone()
+            if not r:
+                return None
+            rid = int(r["id"])
+            conn.execute(
+                "UPDATE receipts SET status = 'sending', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'pending'",
+                (now, rid),
+            )
+            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (rid,)).fetchone()
+            return _row_receipt(updated) if updated else None
+
+    def recover_receipts_on_startup(self) -> int:
+        """进程启动恢复：将上次发送中途崩溃残留的 sending 回执标为 uncertain，不盲目重发。"""
+        now = utc_now_iso()
+        with self._tx() as conn:
+            rows = conn.execute("SELECT id, owner_id, chat_id FROM receipts WHERE status = 'sending'").fetchall()
+            if not rows:
+                return 0
+            conn.execute(
+                """
+                UPDATE receipts
+                SET status = 'uncertain',
+                    last_error = 'Restarted while sending (delivery uncertain)',
+                    updated_at = ?
+                WHERE status = 'sending'
+                """,
+                (now,),
+            )
+            conn.executemany(
+                "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, 'receipt_uncertain', ?, ?, ?)",
+                [(int(r["owner_id"]), int(r["chat_id"]), f"receipt_id={r['id']}: restarted while sending", now) for r in rows],
+            )
+            return len(rows)
 
     def has_due_receipts(self) -> bool:
         now = utc_now_iso()
@@ -986,61 +1168,148 @@ class LedgerRepository:
 
     def list_pending_receipts(self, owner_id: int, limit: int = 10, offset: int = 0) -> tuple[list[ReceiptItem], int]:
         with self._lock:
-            total = int(self._conn.execute("SELECT COUNT(*) FROM receipts WHERE owner_id = ? AND status = 'pending'", (owner_id,)).fetchone()[0])
+            total = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM receipts WHERE owner_id = ? AND status IN ('pending', 'uncertain')",
+                    (owner_id,),
+                ).fetchone()[0]
+            )
             rows = self._conn.execute(
-                "SELECT * FROM receipts WHERE owner_id = ? AND status = 'pending' ORDER BY id ASC LIMIT ? OFFSET ?",
+                "SELECT * FROM receipts WHERE owner_id = ? AND status IN ('pending', 'uncertain') ORDER BY id ASC LIMIT ? OFFSET ?",
                 (owner_id, limit, offset),
             ).fetchall()
             return ([_row_receipt(r) for r in rows], total)
 
-    def mark_receipt_sent(self, receipt_id: int) -> None:
-        now = utc_now_iso()
-        with self._tx() as conn:
-            conn.execute("UPDATE receipts SET status = 'sent', sent_at = ?, last_error = NULL WHERE id = ?", (now, receipt_id))
+    def is_latest_receipt_for_chat(self, owner_id: int, chat_id: int, receipt_id: int) -> bool:
+        """检查当前回执是否为该客户最新账务回执，防止乱序重试的旧回执置顶覆盖最新余额。"""
+        with self._lock:
+            newer = self._conn.execute(
+                """
+                SELECT 1 FROM receipts
+                WHERE owner_id = ? AND chat_id = ? AND id > ? AND status != 'discarded'
+                LIMIT 1
+                """,
+                (owner_id, chat_id, receipt_id),
+            ).fetchone()
+            return newer is None
 
-    def mark_receipt_retry(self, receipt_id: int, delay_seconds: float, error_text: str) -> None:
-        nxt = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    def mark_receipt_sent(self, receipt_id: int, tg_msg_id: int | None = None) -> None:
+        now = utc_now_iso()
         with self._tx() as conn:
             conn.execute(
-                "UPDATE receipts SET attempts = attempts + 1, next_try_at = ?, last_error = ? WHERE id = ?",
-                (nxt, error_text[:300], receipt_id),
+                """
+                UPDATE receipts
+                SET status = 'sent', sent_at = ?, tg_sent_msg_id = COALESCE(?, tg_sent_msg_id),
+                    last_error = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, tg_msg_id, now, receipt_id),
             )
 
-    def mark_receipt_dead(self, receipt_id: int, owner_id: int, error_text: str) -> None:
-        """移除拉黑/销号等不可恢复的待发回执，并记录审计日志以清零待发计数。"""
+    def mark_receipt_retry(self, receipt_id: int, delay_seconds: float, error_text: str) -> None:
+        now = utc_now_iso()
+        nxt = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        with self._tx() as conn:
+            # claim_due_receipt 已在进入 sending 时递增 attempts；若直接从 pending 调用则兼容递增
+            conn.execute(
+                """
+                UPDATE receipts
+                SET status = 'pending',
+                    attempts = CASE WHEN status = 'sending' THEN attempts ELSE attempts + 1 END,
+                    next_try_at = ?,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (nxt, error_text[:300], now, receipt_id),
+            )
+
+    def mark_receipt_uncertain(self, receipt_id: int, owner_id: int, error_text: str) -> None:
+        """网络超时等发送结果不确定的回执保留为 uncertain，由管理员核实后再决定重试或忽略。"""
         now = utc_now_iso()
         with self._tx() as conn:
+            row = conn.execute("SELECT chat_id FROM receipts WHERE id = ? AND owner_id = ?", (receipt_id, owner_id)).fetchone()
             cur = conn.execute(
-                "DELETE FROM receipts WHERE id = ? AND owner_id = ? AND status = 'pending'",
-                (receipt_id, owner_id),
+                """
+                UPDATE receipts
+                SET status = 'uncertain', last_error = ?, updated_at = ?
+                WHERE id = ? AND owner_id = ? AND status IN ('pending', 'sending')
+                """,
+                (error_text[:300], now, receipt_id, owner_id),
             )
             if cur.rowcount > 0:
+                chat_id = int(row["chat_id"]) if row else None
                 conn.execute(
-                    "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, 'receipt_forbidden', NULL, ?, ?)",
-                    (owner_id, f"receipt_id={receipt_id}: {error_text[:200]}", now),
+                    "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, 'receipt_uncertain', ?, ?, ?)",
+                    (owner_id, chat_id, f"receipt_id={receipt_id}: {error_text[:200]}", now),
                 )
 
-    def switch_receipt_link(self, receipt_id: int, link_id: str) -> None:
+    def mark_receipt_failed(self, receipt_id: int, owner_id: int, error_text: str) -> None:
+        """将永久失败或达重试上限的回执标记为 failed 并保留完整记录（不物理删除），同步写审计日志。"""
+        now = utc_now_iso()
         with self._tx() as conn:
-            conn.execute("UPDATE receipts SET link_id = ? WHERE id = ? AND status = 'pending'", (link_id, receipt_id))
+            row = conn.execute("SELECT chat_id, journal_id FROM receipts WHERE id = ? AND owner_id = ?", (receipt_id, owner_id)).fetchone()
+            cur = conn.execute(
+                """
+                UPDATE receipts
+                SET status = 'failed', last_error = ?, updated_at = ?
+                WHERE id = ? AND owner_id = ? AND status IN ('pending', 'sending', 'uncertain')
+                """,
+                (error_text[:300], now, receipt_id, owner_id),
+            )
+            if cur.rowcount > 0:
+                chat_id = int(row["chat_id"]) if row else None
+                jid = row["journal_id"] if row else None
+                conn.execute(
+                    "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, 'receipt_failed', ?, ?, ?)",
+                    (owner_id, chat_id, f"receipt_id={receipt_id} journal_id={jid}: {error_text[:200]}", now),
+                )
+
+    def mark_receipt_dead(self, receipt_id: int, owner_id: int, error_text: str) -> None:
+        """兼容旧接口名，内部保留失败状态而非物理删除。"""
+        self.mark_receipt_failed(receipt_id, owner_id, error_text)
+
+    def switch_receipt_link(self, receipt_id: int, link_id: str) -> None:
+        now = utc_now_iso()
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE receipts SET link_id = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'sending')",
+                (link_id, now, receipt_id),
+            )
 
     def retry_pending_receipts(self, owner_id: int) -> int:
         now = utc_now_iso()
         with self._tx() as conn:
-            cur = conn.execute("UPDATE receipts SET next_try_at = ? WHERE owner_id = ? AND status = 'pending'", (now, owner_id))
+            cur = conn.execute(
+                """
+                UPDATE receipts
+                SET status = 'pending',
+                    next_try_at = ?,
+                    attempts = CASE WHEN attempts >= 24 THEN 23 ELSE attempts END,
+                    updated_at = ?
+                WHERE owner_id = ? AND status IN ('pending', 'uncertain')
+                """,
+                (now, now, owner_id),
+            )
             return cur.rowcount
 
     def discard_receipt(self, owner_id: int, receipt_id: int) -> bool:
         now = utc_now_iso()
         with self._tx() as conn:
+            row = conn.execute("SELECT chat_id FROM receipts WHERE id = ? AND owner_id = ?", (receipt_id, owner_id)).fetchone()
             cur = conn.execute(
-                "DELETE FROM receipts WHERE id = ? AND owner_id = ? AND status = 'pending'",
-                (receipt_id, owner_id),
+                """
+                UPDATE receipts
+                SET status = 'discarded', updated_at = ?
+                WHERE id = ? AND owner_id = ? AND status IN ('pending', 'uncertain', 'failed')
+                """,
+                (now, receipt_id, owner_id),
             )
             if cur.rowcount > 0:
+                chat_id = int(row["chat_id"]) if row else None
                 conn.execute(
-                    "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, 'discard_receipt', NULL, ?, ?)",
-                    (owner_id, f"receipt_id={receipt_id}", now),
+                    "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, 'discard_receipt', ?, ?, ?)",
+                    (owner_id, chat_id, f"receipt_id={receipt_id}", now),
                 )
                 return True
             return False
@@ -1258,6 +1527,13 @@ class LedgerRepository:
             new_photo = cur_photo if photo_file_id is _UNSET else photo_file_id  # type: ignore[assignment]
             new_note = cur_note if footer_note is _UNSET else str(footer_note)
 
+            addr_changed = address is not _UNSET and new_addr != cur_addr
+            photo_auto_cleared = False
+            # 地址发生实质变更且未同步上传新截图时，自动清除旧收款截图，防止二维码与新文字地址不一致
+            if addr_changed and photo_file_id is _UNSET and cur_photo:
+                new_photo = None
+                photo_auto_cleared = True
+
             conn.execute(
                 """
                 INSERT INTO payment_profiles(owner_id, network, address, photo_file_id, footer_note, updated_at)
@@ -1271,6 +1547,26 @@ class LedgerRepository:
                 """,
                 (owner_id, new_net, new_addr, new_photo, new_note, now),
             )
+            if addr_changed:
+                old_tag = "/".join(address_checksum_parts(cur_addr)) if cur_addr else "<empty>"
+                new_tag = "/".join(address_checksum_parts(new_addr)) if new_addr else "<empty>"
+                conn.execute(
+                    "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, 'payment_address', NULL, ?, ?)",
+                    (owner_id, f"net={new_net} {old_tag} -> {new_tag} photo_cleared={photo_auto_cleared}", now),
+                )
+            elif photo_file_id is not _UNSET or footer_note is not _UNSET or network is not _UNSET:
+                changed_fields = []
+                if network is not _UNSET and new_net != cur_net:
+                    changed_fields.append(f"network={new_net}")
+                if photo_file_id is not _UNSET:
+                    changed_fields.append("photo=updated" if new_photo else "photo=cleared")
+                if footer_note is not _UNSET:
+                    changed_fields.append("note=updated" if new_note else "note=cleared")
+                if changed_fields:
+                    conn.execute(
+                        "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, 'payment_profile', NULL, ?, ?)",
+                        (owner_id, ",".join(changed_fields), now),
+                    )
             return PaymentProfile(
                 owner_id=owner_id,
                 network=new_net,

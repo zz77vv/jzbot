@@ -205,9 +205,21 @@ async def test_payment_card_admin_and_business_triggers(tmp_path: Path):
                 }
             )
 
-        # Configure address, note, and photo in admin
+        # Configure address (with checksum validation + two-step confirm), note, and photo in admin
         await dp.feed_update(bot, cb(1, "pay:addr", 10))
+        # Invalid checksum address must be rejected before confirmation
+        await dp.feed_update(bot, priv_msg(101, 101, text="TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQe"))
+        assert repo.get_payment_profile(1) is None
+
+        # Valid TRC20 address generates confirmation card with pay:addr_ok:<tok>
+        bot.session.make_request.reset_mock()
         await dp.feed_update(bot, priv_msg(2, 11, text="TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd"))
+        assert repo.get_payment_profile(1) is None  # 未点击确认前不落库
+        confirm_reqs = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "SendRichMessage"]
+        confirm_cb = confirm_reqs[-1].reply_markup.inline_keyboard[0][0].callback_data
+        assert confirm_cb.startswith("pay:addr_ok:")
+        await dp.feed_update(bot, cb(102, confirm_cb, 102))
+
         await dp.feed_update(bot, cb(3, "pay:note", 12))
         await dp.feed_update(bot, priv_msg(4, 13, text="另也支持 @okpay 收款"))
         await dp.feed_update(bot, cb(5, "pay:photo", 14))
@@ -447,6 +459,143 @@ async def test_admin_guards_invalid_callback_and_link_cache(tmp_path: Path):
         )
         sent_msgs = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "SendRichMessage"]
         assert sent_msgs and "预览已截断" in sent_msgs[-1].rich_message.html and len(sent_msgs[-1].rich_message.html) <= 4096
+    finally:
+        await bot.session.close()
+        repo.close()
+
+
+@pytest.mark.asyncio
+async def test_default_empty_admin_ids_denies_system_maintenance(tmp_path: Path):
+    """P1-12：admin_ids 为空时默认拒绝系统维护（fail-closed）。"""
+    repo = LedgerRepository(tmp_path / "lf.db")
+    bot = Bot(token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    bot.session.make_request = AsyncMock(return_value=SimpleNamespace(message_id=99))
+    try:
+        repo.upsert_link("L1", 1, True)
+        receipts = ReceiptDispatcher(repo, bot)
+        announcer = AnnouncementDispatcher(repo, bot)
+        dp = Dispatcher()
+        dp.include_router(create_admin_router(repo, receipts, announcer, tmp_path / "bak"))
+
+        def cb_as(uid: int, data: str, mid: int) -> Update:
+            return Update.model_validate(
+                {
+                    "update_id": uid,
+                    "callback_query": {
+                        "id": f"cb_{uid}",
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "chat_instance": "ci",
+                        "data": data,
+                        "message": {"message_id": mid, "date": 1700000000, "chat": {"id": 1, "type": "private"}, "text": "x"},
+                    },
+                }
+            )
+
+        await dp.feed_update(bot, cb_as(1, "cfg:menu", 10))
+        edits = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "EditMessageText"]
+        assert edits and "cfg:backup" not in str(edits[-1].reply_markup) and "cfg:health" not in str(edits[-1].reply_markup)
+
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(bot, cb_as(2, "cfg:health", 11))
+        ans = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "AnswerCallbackQuery"]
+        assert ans and "无权" in (ans[-1].text or "")
+    finally:
+        await bot.session.close()
+        repo.close()
+
+
+@pytest.mark.asyncio
+async def test_forwarded_message_ignored_and_quick_adjust_double_click_idempotent(tmp_path: Path):
+    """P1-13 & P1-14：转发消息不误记账；后台快捷调账双击与重复回调严格幂等。"""
+    repo = LedgerRepository(tmp_path / "lf.db")
+    bot = Bot(token="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    bot.session.make_request = AsyncMock(return_value=SimpleNamespace(message_id=99))
+    try:
+        repo.upsert_link("L1", 1, True)
+        receipts = ReceiptDispatcher(repo, bot)
+        announcer = AnnouncementDispatcher(repo, bot)
+        dp = Dispatcher()
+        dp.include_router(create_business_router(repo, receipts))
+        dp.include_router(create_admin_router(repo, receipts, announcer, tmp_path / "bak"))
+
+        # 转发消息 "+100" 不得触发记账
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 1,
+                    "business_message": {
+                        "business_connection_id": "L1",
+                        "message_id": 501,
+                        "date": 1700000000,
+                        "chat": {"id": 20, "type": "private"},
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "forward_origin": {"type": "hidden_user", "date": 1699999900, "sender_user_name": "Someone"},
+                        "text": "+100",
+                    },
+                }
+            ),
+        )
+        c = repo.get_contact(1, 20)
+        assert c is None or not c.has_ledger
+
+        # 正常记账 +50（重复投递相同 message_id 仅记一次）
+        normal_upd = Update.model_validate(
+            {
+                "update_id": 2,
+                "business_message": {
+                    "business_connection_id": "L1",
+                    "message_id": 502,
+                    "date": 1700000000,
+                    "chat": {"id": 20, "type": "private"},
+                    "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                    "text": "+50",
+                },
+            }
+        )
+        await dp.feed_update(bot, normal_upd)
+        await dp.feed_update(bot, normal_upd)
+        assert repo.get_contact(1, 20).balance_tenths == 500
+
+        # 打开后台调账面板，连续两次点击同一个 +10 快捷按钮，仅生效一次
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 3,
+                    "callback_query": {
+                        "id": "cb_adj_open",
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "chat_instance": "ci",
+                        "data": "adj:20",
+                        "message": {"message_id": 10, "date": 1700000000, "chat": {"id": 1, "type": "private"}, "text": "x"},
+                    },
+                }
+            ),
+        )
+        edits = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "EditMessageText"]
+        qadj_cb = edits[-1].reply_markup.inline_keyboard[0][0].callback_data
+        assert qadj_cb.startswith("qadj:")
+
+        for idx in (4, 5):
+            await dp.feed_update(
+                bot,
+                Update.model_validate(
+                    {
+                        "update_id": idx,
+                        "callback_query": {
+                            "id": f"cb_qadj_{idx}",
+                            "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                            "chat_instance": "ci",
+                            "data": qadj_cb,
+                            "message": {"message_id": 10, "date": 1700000000, "chat": {"id": 1, "type": "private"}, "text": "x"},
+                        },
+                    }
+                ),
+            )
+        # 500 + 100 = 600，绝不是 700
+        assert repo.get_contact(1, 20).balance_tenths == 600
     finally:
         await bot.session.close()
         repo.close()
