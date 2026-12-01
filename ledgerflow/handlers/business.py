@@ -28,7 +28,7 @@ def render_statement_card(repo: LedgerRepository, owner_id: int, chat_id: int, t
     if not c or not c.has_ledger:
         return (
             f"<h3>{tg_emoji(CASH)} 客户对账单</h3>"
-            f"<table><tr><td><b>当前余额</b></td><td><b><code>0 {esc(unit)}</code></b></td></tr></table>"
+            f"<blockquote>{tg_emoji(CASH)} <b>当前余额</b><br><mark><b><code>0 {esc(unit)}</code></b></mark></blockquote>"
             "<p><i>暂无记账流水</i></p>"
         )
 
@@ -37,10 +37,11 @@ def render_statement_card(repo: LedgerRepository, owner_id: int, chat_id: int, t
     tag_line = ("  " + " ".join(f"<code>#{esc(t)}</code>" for t in c.tags)) if c.tags else ""
     summary = (
         f"<h3>{tg_emoji(CASH)} {esc(c.label)}{tag_line}</h3>"
-        "<table>"
-        f"<tr><td><b>当前余额</b></td><td><u><b><code>{bal_sign}{fmt_money(c.balance_tenths, unit)}</code></b></u></td></tr>"
-        f"<tr><td><b>累计入账</b></td><td><code>+{fmt_money(c.total_in_tenths, unit)}</code></td></tr>"
-        f"<tr><td><b>累计出账</b></td><td><code>-{fmt_money(c.total_out_tenths, unit)}</code></td></tr>"
+        f"<blockquote>{tg_emoji(CASH)} <b>当前余额</b><br><mark><b><code>{bal_sign}{fmt_money(c.balance_tenths, unit)}</code></b></mark></blockquote>"
+        "<table bordered striped>"
+        '<tr><th>收支汇总</th><th align="right">金额</th></tr>'
+        f'<tr><td>{tg_emoji(UP)} <b>累计入账</b></td><td align="right"><code>+{fmt_money(c.total_in_tenths, unit)}</code></td></tr>'
+        f'<tr><td>{tg_emoji(DOWN)} <b>累计出账</b></td><td align="right"><code>-{fmt_money(c.total_out_tenths, unit)}</code></td></tr>'
         "</table>"
     )
     if not txs:

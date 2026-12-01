@@ -39,14 +39,17 @@ def test_routers_wire_into_dispatcher_and_render_statement(tmp_path: Path):
         card = render_statement_card(repo, 1, 20)
         assert "50 USDT" in card
         assert "测试单" in card
-        assert "<table>" in card
+        assert "<table bordered striped>" in card
+        assert "<blockquote>" in card and "<mark>" in card
         assert "<details>" in card
         assert '<tg-emoji emoji-id="' in card
         assert "#1" not in card
 
         home_txt, home_kb = render_home_view(repo.get_dashboard(1))
         assert "木函记账" in home_txt
-        assert "<table>" in home_txt
+        assert "<table bordered striped>" in home_txt
+        assert "<blockquote>" in home_txt and "<mark>" in home_txt
+        assert "<th>财务指标</th>" in home_txt
         assert "客户预存" in home_txt
         assert "客户未结" in home_txt
         assert "账面净额" in home_txt
@@ -72,7 +75,8 @@ def test_routers_wire_into_dispatcher_and_render_statement(tmp_path: Path):
         c = repo.get_contact(1, 20)
         txs, _ = repo.get_journal(1, 20, limit=3)
         dt_txt, dt_kb = render_contact_detail_view(c, txs, "lst:all:0")
-        assert "<table>" in dt_txt
+        assert "<table bordered striped>" in dt_txt
+        assert "<blockquote>" in dt_txt and "<mark>" in dt_txt
         assert "<details>" in dt_txt
         assert "#1" in dt_txt
         assert any("发收款卡" in b.text for row in dt_kb.inline_keyboard for b in row)

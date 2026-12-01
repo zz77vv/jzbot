@@ -85,9 +85,15 @@ def strip_button_icons(kb: InlineKeyboardMarkup) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _kv_table(rows: list[tuple[str, str]]) -> str:
-    trs = "".join(f"<tr><td><b>{k}</b></td><td>{v}</td></tr>" for k, v in rows)
-    return f"<table>{trs}</table>"
+def _kv_table(rows: list[tuple[str, str]], headers: tuple[str, str] | None = None) -> str:
+    head = f'<tr><th>{headers[0]}</th><th align="right">{headers[1]}</th></tr>' if headers else ""
+    trs = "".join(f'<tr><td>{k}</td><td align="right">{v}</td></tr>' for k, v in rows)
+    return f"<table bordered striped>{head}{trs}</table>"
+
+
+def _hero_card(title: str, value: str, subtitle: str = "") -> str:
+    sub = f"<br><i>{subtitle}</i>" if subtitle else ""
+    return f"<blockquote>{title}<br><mark><b><code>{value}</code></b></mark>{sub}</blockquote>"
 
 
 def format_tx_line(tx: JournalEntry, unit: str = "USDT", tz_offset: int = 8, show_id: bool = True) -> str:
@@ -115,20 +121,24 @@ def render_home_view(d: DashboardStats, unit: str = "USDT") -> tuple[str, Inline
     net = d.positive_sum + d.debt_sum
     net_sign = "+" if net > 0 else ""
     rows = [
-        ("账面净额", f"<u><b><code>{net_sign}{fmt_money(net, unit)}</code></b></u>"),
-        ("客户预存", f"<code>+{fmt_money(d.positive_sum, unit)}</code>（{d.positive_count}人）"),
-        ("客户未结", f"<code>{fmt_money(d.debt_sum, unit)}</code>（{d.debt_count}人）"),
-        ("今日入账", f"<code>+{fmt_money(d.today_in, unit)}</code>"),
-        ("今日出账", f"<code>-{fmt_money(d.today_out, unit)}</code>（{d.today_tx_count}笔）"),
-        ("客户账本", f"<code>{d.total_contacts}</code> 位"),
+        (f"{tg_emoji(GREEN)} <b>客户预存</b>", f"<code>+{fmt_money(d.positive_sum, unit)}</code>（{d.positive_count}人）"),
+        (f"{tg_emoji(RED)} <b>客户未结</b>", f"<code>{fmt_money(d.debt_sum, unit)}</code>（{d.debt_count}人）"),
+        (f"{tg_emoji(UP)} <b>今日入账</b>", f"<code>+{fmt_money(d.today_in, unit)}</code>"),
+        (f"{tg_emoji(DOWN)} <b>今日出账</b>", f"<code>-{fmt_money(d.today_out, unit)}</code>（{d.today_tx_count}笔）"),
+        (f"{tg_emoji(GLOBE)} <b>客户账本</b>", f"<code>{d.total_contacts}</code> 位"),
     ]
     if d.pending_receipts > 0:
-        rows.append(("待发回执", f"{tg_emoji(WARN)} <b><code>{d.pending_receipts}</code> 条</b>"))
+        rows.append((f"{tg_emoji(WARN)} <b>待发回执</b>", f"<b><code>{d.pending_receipts}</code> 条</b>"))
 
+    hero = _hero_card(
+        f"{tg_emoji(CASH)} <b>账面净额</b>",
+        f"{net_sign}{fmt_money(net, unit)}",
+        f"更新于 {fmt_tg_now('r')}",
+    )
     text = (
         f"<h3>{tg_emoji(DIAMOND)} 木函记账 · 财务总控台</h3>"
-        f"<p><i>更新于 {fmt_tg_now('r')}</i></p>"
-        f"{_kv_table(rows)}"
+        f"{hero}"
+        f"{_kv_table(rows, headers=('财务指标', '当前数值'))}"
         "<details><summary>使用说明</summary>"
         "<p>在客户私聊直接发：<code>+100</code> 入账 · <code>-50</code> 出账 · <code>撤销</code> 冲正 · <code>/</code> 对账单 · <code>//</code> 清账 · <code>地址</code> 收款卡</p>"
         "</details>"
@@ -223,19 +233,23 @@ def render_contact_detail_view(
     title_icon = GREEN if c.balance_tenths > 0 else (RED if c.balance_tenths < 0 else CASH)
 
     info_rows = [
-        ("当前余额", f"<u><b><code>{bal_sign}{fmt_money(c.balance_tenths, unit)}</code></b></u>"),
-        ("累计入账", f"<code>+{fmt_money(c.total_in_tenths, unit)}</code>"),
-        ("累计出账", f"<code>-{fmt_money(c.total_out_tenths, unit)}</code>"),
-        ("流水笔数", f"<code>{c.tx_count}</code> 笔"),
-        ("TG 账号", f"{esc(c.tg_display_name)}（{uname}）"),
-        ("数字 ID", f"<code>{c.chat_id}</code>"),
+        (f"{tg_emoji(UP)} <b>累计入账</b>", f"<code>+{fmt_money(c.total_in_tenths, unit)}</code>"),
+        (f"{tg_emoji(DOWN)} <b>累计出账</b>", f"<code>-{fmt_money(c.total_out_tenths, unit)}</code>"),
+        (f"{tg_emoji(GLOBE)} <b>TG 账号</b>", f"{esc(c.tg_display_name)}（{uname}）"),
+        (f"{tg_emoji(LINK)} <b>数字 ID</b>", f"<code>{c.chat_id}</code>"),
     ]
     if c.tags:
-        info_rows.append(("客户标签", " ".join(f"<code>#{esc(t)}</code>" for t in c.tags)))
+        info_rows.append((f"{tg_emoji(TAG)} <b>客户标签</b>", " ".join(f"<code>#{esc(t)}</code>" for t in c.tags)))
 
+    hero = _hero_card(
+        f"{tg_emoji(CASH)} <b>当前余额</b>",
+        f"{bal_sign}{fmt_money(c.balance_tenths, unit)}",
+        f"累计流水 {c.tx_count} 笔",
+    )
     parts = [
         f'<h3>{tg_emoji(title_icon)} <a href="tg://user?id={c.chat_id}">{esc(c.label)}</a></h3>',
-        _kv_table(info_rows),
+        hero,
+        _kv_table(info_rows, headers=("账本信息", "详情")),
     ]
     if recent_txs:
         tx_lines = "<br>".join(format_tx_line(tx, unit, tz_offset) for tx in recent_txs)
@@ -305,22 +319,26 @@ def render_report_view(rep: FinancialReport, unit: str = "USDT") -> tuple[str, I
     medals = (GOLD, SILVER, BRONZE)
 
     table_rows = [
-        ("净流入", f"<u><b><code>{net_sign}{fmt_money(rep.net_flow, unit)}</code></b></u>"),
-        ("总入账", f"<code>+{fmt_money(rep.total_in, unit)}</code>"),
-        ("总出账", f"<code>-{fmt_money(rep.total_out, unit)}</code>"),
+        (f"{tg_emoji(UP)} <b>总入账</b>", f"<code>+{fmt_money(rep.total_in, unit)}</code>"),
+        (f"{tg_emoji(DOWN)} <b>总出账</b>", f"<code>-{fmt_money(rep.total_out, unit)}</code>"),
     ]
     if rep.cross_period_void_net != 0:
         v_sign = "+" if rep.cross_period_void_net > 0 else ""
-        table_rows.append(("跨期冲正", f"<code>{v_sign}{fmt_money(rep.cross_period_void_net, unit)}</code>"))
+        table_rows.append((f"{tg_emoji(REFRESH)} <b>跨期冲正</b>", f"<code>{v_sign}{fmt_money(rep.cross_period_void_net, unit)}</code>"))
     table_rows.extend(
         [
-            ("有效笔数", f"<code>{rep.tx_count}</code> 笔"),
-            ("活跃客户", f"<code>{rep.active_contacts}</code> 人"),
+            (f"{tg_emoji(CHART)} <b>有效笔数</b>", f"<code>{rep.tx_count}</code> 笔"),
+            (f"{tg_emoji(GLOBE)} <b>活跃客户</b>", f"<code>{rep.active_contacts}</code> 人"),
         ]
+    )
+    hero = _hero_card(
+        f"{tg_emoji(CASH)} <b>{labels[period]}净流入</b>",
+        f"{net_sign}{fmt_money(rep.net_flow, unit)}",
     )
     blocks = [
         f"<h3>{tg_emoji(CHART)} 财务报表 · {labels[period]}</h3>",
-        _kv_table(table_rows),
+        hero,
+        _kv_table(table_rows, headers=("收支项目", "统计数据")),
     ]
     if rep.top_positive:
         pos_rows = [
@@ -330,7 +348,7 @@ def render_report_view(rep: FinancialReport, unit: str = "USDT") -> tuple[str, I
             )
             for i, c in enumerate(rep.top_positive, 1)
         ]
-        blocks.append(f"<details><summary>预存 Top 5</summary>{_kv_table(pos_rows)}</details>")
+        blocks.append(f"<details><summary>预存 Top 5</summary>{_kv_table(pos_rows, headers=('客户', '余额'))}</details>")
     if rep.top_debt:
         debt_rows = [
             (
@@ -339,7 +357,7 @@ def render_report_view(rep: FinancialReport, unit: str = "USDT") -> tuple[str, I
             )
             for i, c in enumerate(rep.top_debt, 1)
         ]
-        blocks.append(f"<details><summary>未结 Top 5</summary>{_kv_table(debt_rows)}</details>")
+        blocks.append(f"<details><summary>未结 Top 5</summary>{_kv_table(debt_rows, headers=('客户', '余额'))}</details>")
 
     def pbtn(key: str, text: str) -> InlineKeyboardButton:
         return btn_primary(text, f"rep:{key}") if period == key else btn(text, f"rep:{key}")
@@ -358,9 +376,10 @@ def render_settings_view(d: DashboardStats, *, is_admin: bool = False) -> tuple[
         f"<h3>{tg_emoji(SETTINGS)} 系统维护与设置</h3>"
         + _kv_table(
             [
-                ("待发回执数", f"<code>{d.pending_receipts}</code> 条"),
-                ("回执自动置顶", f"<code>{'已开启' if d.auto_pin else '已关闭'}</code>"),
-            ]
+                (f"{tg_emoji(MAIL)} <b>待发回执数</b>", f"<code>{d.pending_receipts}</code> 条"),
+                (f"{tg_emoji(PIN_MSG)} <b>回执自动置顶</b>", f"<code>{'已开启' if d.auto_pin else '已关闭'}</code>"),
+            ],
+            headers=("配置项", "当前状态"),
         )
     )
     rows = [
@@ -425,11 +444,12 @@ def render_announce_status_view(
         f"<h3>{tg_emoji(ANNOUNCE)} 定向通知 #{ann_id} · <code>{status}</code></h3>"
         + _kv_table(
             [
-                ("目标范围", f"<code>{esc(target_desc)}</code>"),
-                ("等待 / 发送中", f"<code>{counts['pending']}</code> / <code>{counts['sending']}</code>"),
-                ("已发 / 失败", f"<code>{counts['sent']}</code> / <code>{counts['failed']}</code>"),
-                ("不确定 / 已取消", f"<code>{counts['uncertain']}</code> / <code>{counts['cancelled']}</code>"),
-            ]
+                (f"{tg_emoji(TAG)} <b>目标范围</b>", f"<code>{esc(target_desc)}</code>"),
+                (f"{tg_emoji(REFRESH)} <b>等待 / 发送中</b>", f"<code>{counts['pending']}</code> / <code>{counts['sending']}</code>"),
+                (f"{tg_emoji(OK)} <b>已发 / 失败</b>", f"<code>{counts['sent']}</code> / <code>{counts['failed']}</code>"),
+                (f"{tg_emoji(WARN)} <b>不确定 / 已取消</b>", f"<code>{counts['uncertain']}</code> / <code>{counts['cancelled']}</code>"),
+            ],
+            headers=("进度项", "统计"),
         )
     )
     rows: list[list[InlineKeyboardButton]] = []
@@ -467,19 +487,19 @@ def render_payment_settings_view(profile: PaymentProfile | None) -> tuple[str, I
     note = profile.footer_note.strip() if profile else ""
     network = profile.network if profile else "TRC20"
 
-    rows = [("主地址", f"<code>{esc(addr)}</code>" if addr else "<i>未设置</i>")]
+    rows = [(f"{tg_emoji(PAY)} <b>主地址</b>", f"<code>{esc(addr)}</code>" if addr else "<i>未设置</i>")]
     if addr:
         if len(addr) >= 12:
             head, mid, tail = address_checksum_parts(addr)
-            rows.append(("核对码", f"<code>{esc(head)}</code> / <code>{esc(mid)}</code> / <code>{esc(tail)}</code>"))
+            rows.append((f"{tg_emoji(SHIELD)} <b>核对码</b>", f"<code>{esc(head)}</code> / <code>{esc(mid)}</code> / <code>{esc(tail)}</code>"))
         else:
-            rows.append(("核对码", "<i>地址不足 12 位</i>"))
-    rows.append(("顶部截图", "已上传" if has_photo else "未上传（发送纯文字卡片）"))
-    rows.append(("底部说明", esc(note) if note else "<i>未设置</i>"))
+            rows.append((f"{tg_emoji(SHIELD)} <b>核对码</b>", "<i>地址不足 12 位</i>"))
+    rows.append((f"{tg_emoji(CLIP)} <b>顶部截图</b>", "已上传" if has_photo else "未上传（纯文字）"))
+    rows.append((f"{tg_emoji(CHAT)} <b>底部说明</b>", esc(note) if note else "<i>未设置</i>"))
 
     text = (
         f"<h3>{tg_emoji(PAY)} 收款卡片设置（{esc(network)}）</h3>"
-        f"{_kv_table(rows)}"
+        f"{_kv_table(rows, headers=('收款项', '当前配置'))}"
         "<footer>在客户私聊发送 <code>地址</code>（仅您自己发才触发），或在客户详情页点「发收款卡」，将自动附带客户当前未结金额。</footer>"
     )
     row2 = [btn("底部补充说明", "pay:note", icon=CHAT)]
