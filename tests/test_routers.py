@@ -52,8 +52,8 @@ def test_routers_wire_into_dispatcher_and_render_statement(tmp_path: Path):
         assert home_kb.inline_keyboard[0][0].style == "success"
         assert home_kb.inline_keyboard[0][0].icon_custom_emoji_id == "5416081784641168838"
         assert home_kb.inline_keyboard[0][1].style == "danger"
-        assert home_kb.inline_keyboard[0][2].style == "primary"
-        assert home_kb.inline_keyboard[0][2].icon_custom_emoji_id == "5447410659077661506"
+        assert home_kb.inline_keyboard[1][0].style == "primary"
+        assert home_kb.inline_keyboard[1][0].icon_custom_emoji_id == "5447410659077661506"
         assert any("收款设置" in b.text and b.icon_custom_emoji_id == "5402186569006210455" for row in home_kb.inline_keyboard for b in row)
         assert all("导出" not in b.text and "搜索" not in b.text for row in home_kb.inline_keyboard for b in row)
 

@@ -140,6 +140,20 @@ def fmt_local_dt(iso_utc: str, tz_offset_hours: int = 8) -> str:
         return iso_utc[:16]
 
 
+def fmt_tg_time(iso_utc: str, tz_offset_hours: int = 8, fmt: str = "dt") -> str:
+    fallback = fmt_local_dt(iso_utc, tz_offset_hours)
+    try:
+        unix = int(parse_utc(iso_utc).timestamp())
+        return f'<tg-time unix="{unix}" format="{fmt}">{esc(fallback)}</tg-time>'
+    except ValueError:
+        return esc(fallback)
+
+
+def fmt_tg_now(fmt: str = "r") -> str:
+    unix = int(datetime.now(timezone.utc).timestamp())
+    return f'<tg-time unix="{unix}" format="{fmt}">刚刚</tg-time>'
+
+
 def period_start_utc(period: Literal["today", "week", "month", "all"], tz_offset_hours: int = 8) -> str | None:
     if period == "all":
         return None

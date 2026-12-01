@@ -32,7 +32,7 @@ def render_statement_card(repo: LedgerRepository, owner_id: int, chat_id: int, t
     summary = (
         f"{tg_emoji(CASH)} <b>{esc(c.label)}</b>{tag_line}\n\n"
         "<blockquote><b>账本摘要</b>\n"
-        f"当前余额　<b><code>{bal_sign}{fmt_money(c.balance_tenths, unit)}</code></b>\n"
+        f"当前余额　<u><b><code>{bal_sign}{fmt_money(c.balance_tenths, unit)}</code></b></u>\n"
         f"{tg_emoji(UP)} 累计入账 <code>+{fmt_money(c.total_in_tenths, unit)}</code>  ·  {tg_emoji(DOWN)} 累计出账 <code>-{fmt_money(c.total_out_tenths, unit)}</code></blockquote>"
     )
     if not txs:

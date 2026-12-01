@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
-from ledgerflow.domain import address_checksum_parts, esc, fmt_local_dt, fmt_money
+from ledgerflow.domain import address_checksum_parts, esc, fmt_money, fmt_num, fmt_tg_now, fmt_tg_time
 from ledgerflow.emojis import (
     ANNOUNCE,
     BRONZE,
@@ -45,6 +45,7 @@ from ledgerflow.emojis import (
     TAG,
     TRASH,
     UP,
+    WARN,
     tg_emoji,
 )
 from ledgerflow.repository import Contact, DashboardStats, FinancialReport, JournalEntry, PaymentProfile, ReceiptItem
@@ -85,7 +86,7 @@ def strip_button_icons(kb: InlineKeyboardMarkup) -> InlineKeyboardMarkup:
 
 
 def format_tx_line(tx: JournalEntry, unit: str = "USDT", tz_offset: int = 8, show_id: bool = True) -> str:
-    ts = fmt_local_dt(tx.created_at, tz_offset)
+    ts = fmt_tg_time(tx.created_at, tz_offset, "dt")
     display_note = "" if (not show_id and tx.kind == "void") else tx.note
     note = f"  ·  {esc(display_note)}" if display_note else ""
     if tx.kind == "in":
@@ -101,40 +102,51 @@ def format_tx_line(tx: JournalEntry, unit: str = "USDT", tz_offset: int = 8, sho
         sign = "+" if tx.delta_tenths >= 0 else ""
         op = f"调账 <code>{sign}{fmt_money(tx.delta_tenths, unit)}</code>"
     prefix = f"<code>#{tx.id}</code>  " if show_id else ""
-    line = f"{prefix}<code>{ts}</code>  {op}{note}  →  <code>{fmt_money(tx.balance_after, unit)}</code>"
+    line = f"{prefix}{ts}  {op}{note}  →  <code>{fmt_money(tx.balance_after, unit)}</code>"
     return f"<s>{line}</s>" if tx.voided_by_id else line
 
 
 def render_home_view(d: DashboardStats, unit: str = "USDT") -> tuple[str, InlineKeyboardMarkup]:
     net = d.positive_sum + d.debt_sum
     net_sign = "+" if net > 0 else ""
+    receipt_alert = (
+        f"  ·  {tg_emoji(WARN)} 待发回执 <b><code>{d.pending_receipts}</code></b> 条"
+        if d.pending_receipts > 0
+        else ""
+    )
     text = (
-        f"{tg_emoji(DIAMOND)} <b>木函记账</b>  ·  <i>财务总控台</i>\n\n"
+        f"{tg_emoji(DIAMOND)} <b>木函记账</b>  ·  <i>财务总控台</i>\n"
+        f"<i>更新于 {fmt_tg_now('r')}</i>\n\n"
         f"<blockquote><b>{tg_emoji(CASH)} 资产总览</b>\n"
-        f"客户预存　<code>+{fmt_money(d.positive_sum, unit)}</code>  ({d.positive_count}人)\n"
-        f"客户未结　<code>{fmt_money(d.debt_sum, unit)}</code>  ({d.debt_count}人)\n"
-        f"账面净额　<b><code>{net_sign}{fmt_money(net, unit)}</code></b></blockquote>\n\n"
-        f"<blockquote><b>{tg_emoji(CALENDAR)} 今日动态</b>\n"
-        f"入账 <code>+{fmt_money(d.today_in, unit)}</code>  ·  出账 <code>-{fmt_money(d.today_out, unit)}</code>  ·  <code>{d.today_tx_count}</code> 笔\n"
-        f"客户账本 <code>{d.total_contacts}</code>（零余额 <code>{d.zero_count}</code>）  ·  待发回执 <code>{d.pending_receipts}</code></blockquote>"
+        f"账面净额　<u><b><code>{net_sign}{fmt_money(net, unit)}</code></b></u>\n"
+        "──────────────────\n"
+        f"{tg_emoji(GREEN)} 客户预存　<code>+{fmt_money(d.positive_sum, unit)}</code>（{d.positive_count}人）\n"
+        f"{tg_emoji(RED)} 客户未结　<code>{fmt_money(d.debt_sum, unit)}</code>（{d.debt_count}人）</blockquote>\n\n"
+        f"<blockquote><b>{tg_emoji(CALENDAR)} 今日动态</b>  ·  <code>{d.today_tx_count}</code> 笔\n"
+        f"{tg_emoji(UP)} 入账 <code>+{fmt_money(d.today_in, unit)}</code>  ·  {tg_emoji(DOWN)} 出账 <code>-{fmt_money(d.today_out, unit)}</code>\n"
+        f"客户账本 <code>{d.total_contacts}</code> 位{receipt_alert}</blockquote>"
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 btn_success(f"预存 ({d.positive_count})", "lst:positive:0", icon=GREEN),
                 btn_danger(f"未结 ({d.debt_count})", "lst:debt:0", icon=RED),
-                btn_primary(f"全部 ({d.total_contacts})", "lst:all:0", icon=GLOBE),
             ],
             [
+                btn_primary(f"全部账本 ({d.total_contacts})", "lst:all:0", icon=GLOBE),
                 btn("今日活跃", "lst:today:0", icon=CALENDAR),
-                btn("标签筛选", "tags:menu", icon=TAG),
-                btn_success("收款设置", "pay:menu", icon=PAY),
             ],
             [
                 btn_primary("财务报表", "rep:today", icon=CHART),
+                btn("标签筛选", "tags:menu", icon=TAG),
+            ],
+            [
+                btn_success("收款设置", "pay:menu", icon=PAY),
                 btn("定向通知", "ann:menu", icon=ANNOUNCE),
+            ],
+            [
                 btn("系统维护", "cfg:menu", icon=SETTINGS),
-                btn("刷新", "home", icon=REFRESH),
+                btn("刷新数据", "home", icon=REFRESH),
             ],
         ]
     )
@@ -174,9 +186,11 @@ def render_contact_list_view(
         f"<blockquote>共 <b>{total}</b> 位客户  ·  余额合计 <b><code>{sum_sign}{fmt_money(sum_balance, unit)}</code></b></blockquote>"
     )
     rows: list[list[InlineKeyboardButton]] = []
+    short_unit = "U" if unit == "USDT" else unit
     for c in items:
         sign = "+" if c.balance_tenths > 0 else ""
-        label = f"{c.label}  ·  {sign}{fmt_money(c.balance_tenths, unit)}"
+        short_name = c.label if len(c.label) <= 10 else c.label[:9] + "…"
+        label = f"{sign}{fmt_num(c.balance_tenths)} {short_unit}  ·  {short_name}"
         row_icon = GREEN if c.balance_tenths > 0 else (RED if c.balance_tenths < 0 else None)
         rows.append([btn(label, f"ct:{c.chat_id}", icon=row_icon)])
     nav: list[InlineKeyboardButton] = []
@@ -198,24 +212,19 @@ def render_contact_detail_view(
     tz_offset: int = 8,
 ) -> tuple[str, InlineKeyboardMarkup]:
     uname = f"@{esc(c.tg_username)}" if c.tg_username else "无"
-    tags_str = " ".join(f"<code>#{esc(t)}</code>" for t in c.tags) if c.tags else "未设置"
+    tags_inline = ("  " + " ".join(f"<code>#{esc(t)}</code>" for t in c.tags)) if c.tags else ""
     bal_sign = "+" if c.balance_tenths > 0 else ""
     title_icon = GREEN if c.balance_tenths > 0 else (RED if c.balance_tenths < 0 else CASH)
 
     parts = [
-        f"{tg_emoji(title_icon)} <b>{esc(c.label)}</b>",
+        f'{tg_emoji(title_icon)} <a href="tg://user?id={c.chat_id}"><b>{esc(c.label)}</b></a>{tags_inline}',
         (
-            "<blockquote><b>客户档案</b>\n"
-            f"TG 名称　{esc(c.tg_display_name)}（{uname}）\n"
-            f"数字 ID　<code>{c.chat_id}</code>\n"
-            f"标签组　{tags_str}</blockquote>"
-        ),
-        (
-            "<blockquote><b>账本余额</b>\n"
-            f"当前余额　<b><code>{bal_sign}{fmt_money(c.balance_tenths, unit)}</code></b>\n"
-            f"{tg_emoji(UP)} 累计入账　<code>+{fmt_money(c.total_in_tenths, unit)}</code>\n"
-            f"{tg_emoji(DOWN)} 累计出账　<code>-{fmt_money(c.total_out_tenths, unit)}</code>\n"
-            f"流水笔数　<code>{c.tx_count}</code> 笔</blockquote>"
+            "<blockquote>"
+            f"当前余额　<u><b><code>{bal_sign}{fmt_money(c.balance_tenths, unit)}</code></b></u>\n"
+            f"{tg_emoji(UP)} 入账 <code>+{fmt_money(c.total_in_tenths, unit)}</code>  ·  {tg_emoji(DOWN)} 出账 <code>-{fmt_money(c.total_out_tenths, unit)}</code>\n"
+            "──────────────────\n"
+            f"TG 账号　{esc(c.tg_display_name)}（{uname}） · 流水 <code>{c.tx_count}</code> 笔\n"
+            f"数字 ID　<code>{c.chat_id}</code></blockquote>"
         ),
     ]
     if recent_txs:
@@ -226,17 +235,19 @@ def render_contact_detail_view(
         inline_keyboard=[
             [
                 btn_primary("后台调账", f"adj:{c.chat_id}", icon=EDIT),
-                btn_danger("结清归零", f"stl_ask:{c.chat_id}", icon=TRASH),
+                btn_success("发收款卡", f"pay:send:{c.chat_id}", icon=PAY),
             ],
             [
-                btn_success("发收款卡", f"pay:send:{c.chat_id}", icon=PAY),
                 btn("全部流水", f"hist:{c.chat_id}:0", icon=CHART),
                 btn("定位聊天", f"loc:{c.chat_id}", icon=PIN_LOC),
             ],
             [
                 btn("设别名", f"alias:{c.chat_id}", icon=EDIT),
                 btn("设标签", f"tagset:{c.chat_id}", icon=TAG),
+            ],
+            [
                 btn_copy("复制 ID", str(c.chat_id), icon=LINK),
+                btn_danger("结清归零", f"stl_ask:{c.chat_id}", icon=TRASH),
             ],
             [
                 btn("← 返回列表", back_cb),
@@ -279,28 +290,29 @@ def render_history_view(
 def render_report_view(rep: FinancialReport, unit: str = "USDT") -> tuple[str, InlineKeyboardMarkup]:
     labels = {"today": "今日", "week": "本周", "month": "本月", "all": "全部历史"}
     period = rep.period
-    net_sign = "+" if rep.net_flow >= 0 else ""
+    net_sign = "+" if rep.net_flow > 0 else ""
     medals = (GOLD, SILVER, BRONZE)
 
     blocks = [
         f"{tg_emoji(CHART)} <b>财务报表</b>  ·  <i>{labels[period]}</i>",
         (
             "<blockquote><b>收支汇总</b>\n"
+            f"{tg_emoji(DIAMOND)} 净流入　<u><b><code>{net_sign}{fmt_money(rep.net_flow, unit)}</code></b></u>\n"
+            "──────────────────\n"
             f"{tg_emoji(UP)} 总入账　<code>+{fmt_money(rep.total_in, unit)}</code>\n"
             f"{tg_emoji(DOWN)} 总出账　<code>-{fmt_money(rep.total_out, unit)}</code>\n"
-            f"{tg_emoji(DIAMOND)} 净流入　<b><code>{net_sign}{fmt_money(rep.net_flow, unit)}</code></b>\n"
             f"有效笔数 <code>{rep.tx_count}</code> 笔  ·  活跃客户 <code>{rep.active_contacts}</code> 人</blockquote>"
         ),
     ]
     if rep.top_positive:
         lines = "\n".join(
-            f"{tg_emoji(medals[i - 1]) if i <= 3 else f'{i}.'} {esc(c.label)}　<code>+{fmt_money(c.balance_tenths, unit)}</code>"
+            f'{tg_emoji(medals[i - 1]) if i <= 3 else f"{i}."} <a href="tg://user?id={c.chat_id}">{esc(c.label)}</a>　<code>+{fmt_money(c.balance_tenths, unit)}</code>'
             for i, c in enumerate(rep.top_positive, 1)
         )
         blocks.append(f"<blockquote expandable><b>预存 Top 5（点击展开）</b>\n{lines}</blockquote>")
     if rep.top_debt:
         lines = "\n".join(
-            f"{tg_emoji(medals[i - 1]) if i <= 3 else f'{i}.'} {esc(c.label)}　<code>{fmt_money(c.balance_tenths, unit)}</code>"
+            f'{tg_emoji(medals[i - 1]) if i <= 3 else f"{i}."} <a href="tg://user?id={c.chat_id}">{esc(c.label)}</a>　<code>{fmt_money(c.balance_tenths, unit)}</code>'
             for i, c in enumerate(rep.top_debt, 1)
         )
         blocks.append(f"<blockquote expandable><b>未结 Top 5（点击展开）</b>\n{lines}</blockquote>")
@@ -447,11 +459,15 @@ def render_payment_settings_view(profile: PaymentProfile | None) -> tuple[str, I
     row2 = [btn("底部补充说明", "pay:note", icon=CHAT)]
     if has_photo:
         row2.append(btn("清除截图", "pay:del_photo", icon=TRASH))
+    row3 = [btn_success("预览收款卡", "pay:preview", icon=EYE)]
+    if addr:
+        row3.append(btn_copy("复制地址", addr, icon=LINK))
+    row3.append(btn("返回首页", "home", icon=HOME))
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [btn_primary("设置地址", "pay:addr", icon=EDIT), btn("上传截图", "pay:photo", icon=CLIP)],
             row2,
-            [btn_success("预览收款卡", "pay:preview", icon=EYE), btn("返回首页", "home", icon=HOME)],
+            row3,
         ]
     )
     return (text, kb)
