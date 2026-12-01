@@ -410,8 +410,9 @@ def render_announce_picker_view(tags: list[str]) -> tuple[str, InlineKeyboardMar
         [btn_success("预存客户（余额 > 0）", "ann:pick:positive", icon=GREEN), btn("非负余额（含零）", "ann:pick:non_negative")],
         [btn_danger("未结客户（余额 < 0）", "ann:pick:debt", icon=RED)],
     ]
-    for i in range(0, min(len(tags), 6), 2):
-        row = [btn(f"标签 #{t}", f"ann:pick:tag:{t}", icon=TAG) for t in tags[i : i + 2]]
+    safe_tags = [t for t in tags if len(f"ann:pick:tag:{t}".encode("utf-8")) <= 64]
+    for i in range(0, min(len(safe_tags), 6), 2):
+        row = [btn(f"标签 #{t}", f"ann:pick:tag:{t}", icon=TAG) for t in safe_tags[i : i + 2]]
         rows.append(row)
     rows.append([btn("返回首页", "home", icon=HOME)])
     return (text, InlineKeyboardMarkup(inline_keyboard=rows))

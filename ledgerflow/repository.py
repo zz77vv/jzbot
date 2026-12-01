@@ -171,10 +171,19 @@ def _parse_tags(raw: str | None) -> list[str]:
     return [t.strip() for t in raw.split(",") if t.strip()]
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节数安全截断，避免多字节中文字符被截断或触发回调 64 字节上限。"""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _serialize_tags(tags: list[str]) -> str:
     seen: list[str] = []
     for t in tags:
-        clean = t.strip().replace(",", "")[:20]
+        # 剔除分隔符逗号与回调分隔符冒号，并按 40 字节截断（含最长前缀后 <= 64 字节）
+        clean = _truncate_utf8(t.strip().replace(",", "").replace(":", ""), 40)
         if clean and clean not in seen:
             seen.append(clean)
     return ",".join(seen[:8])
@@ -522,15 +531,20 @@ class LedgerRepository:
                 bal = int(row["balance_tenths"]) if row else 0
                 return PostResult(False, True, None, bal, bal, None, "duplicate")
 
+            # 以最近一次清账(settle)流水作为不可跨越的撤销边界，防止清账后撤销穿透历史流水
             target = conn.execute(
                 """
                 SELECT * FROM journal
                 WHERE owner_id = ? AND chat_id = ?
                   AND kind IN ('in', 'out', 'adjust')
                   AND voided_by_id IS NULL
+                  AND id > COALESCE((
+                      SELECT MAX(id) FROM journal
+                      WHERE owner_id = ? AND chat_id = ? AND kind = 'settle'
+                  ), 0)
                 ORDER BY id DESC LIMIT 1
                 """,
-                (owner_id, chat_id),
+                (owner_id, chat_id, owner_id, chat_id),
             ).fetchone()
             c = conn.execute(
                 "SELECT balance_tenths, total_in_tenths, total_out_tenths, tx_count FROM contacts WHERE owner_id = ? AND chat_id = ?",
@@ -991,6 +1005,20 @@ class LedgerRepository:
                 "UPDATE receipts SET attempts = attempts + 1, next_try_at = ?, last_error = ? WHERE id = ?",
                 (nxt, error_text[:300], receipt_id),
             )
+
+    def mark_receipt_dead(self, receipt_id: int, owner_id: int, error_text: str) -> None:
+        """移除拉黑/销号等不可恢复的待发回执，并记录审计日志以清零待发计数。"""
+        now = utc_now_iso()
+        with self._tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM receipts WHERE id = ? AND owner_id = ? AND status = 'pending'",
+                (receipt_id, owner_id),
+            )
+            if cur.rowcount > 0:
+                conn.execute(
+                    "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, 'receipt_forbidden', NULL, ?, ?)",
+                    (owner_id, f"receipt_id={receipt_id}: {error_text[:200]}", now),
+                )
 
     def switch_receipt_link(self, receipt_id: int, link_id: str) -> None:
         with self._tx() as conn:

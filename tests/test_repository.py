@@ -113,3 +113,34 @@ def test_crm_alias_tags_reports_and_csv_export(tmp_path: Path):
         assert p3.photo_file_id is None and p3.footer_note == "另也支持 @okpay 收款"
     finally:
         repo.close()
+
+
+def test_settle_blocks_prior_void_and_tag_utf8_limit(tmp_path: Path):
+    repo = LedgerRepository(tmp_path / "lf.db")
+    try:
+        repo.upsert_link("L1", 1, True)
+        repo.post_entry(owner_id=1, chat_id=300, tg_msg_id=1, link_id="L1", kind="in", amount_tenths=1000)
+        s = repo.settle_balance(owner_id=1, chat_id=300, actor_id=1, tg_msg_id=2, link_id="L1")
+        assert s.applied and s.balance_after == 0
+
+        # 清账后不能穿透 settle 边界撤销清账前的流水
+        u_blocked = repo.void_last_entry(owner_id=1, chat_id=300, actor_id=1, tg_msg_id=3, link_id="L1")
+        assert not u_blocked.applied and u_blocked.reason == "nothing_to_void"
+        assert repo.get_contact(1, 300).balance_tenths == 0
+
+        # 清账后新记一笔再撤销可正常冲正
+        repo.post_entry(owner_id=1, chat_id=300, tg_msg_id=4, link_id="L1", kind="in", amount_tenths=500)
+        u_after = repo.void_last_entry(owner_id=1, chat_id=300, actor_id=1, tg_msg_id=5, link_id="L1")
+        assert u_after.applied and u_after.balance_after == 0
+
+        # 长中文与含冒号标签安全截断，保证 callback_data <= 64 字节
+        long_tag = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸:测试"
+        repo.set_tags(1, 300, [long_tag])
+        saved = repo.get_contact(1, 300).tags
+        assert len(saved) == 1
+        assert ":" not in saved[0]
+        assert len(saved[0].encode("utf-8")) <= 40
+        assert len(f"ann:pick:tag:{saved[0]}".encode("utf-8")) <= 64
+        assert len(f"lst:tag:{saved[0]}:0".encode("utf-8")) <= 64
+    finally:
+        repo.close()

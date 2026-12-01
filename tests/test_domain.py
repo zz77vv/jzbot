@@ -6,6 +6,7 @@ from ledgerflow.domain import (
     build_receipt_html,
     fmt_money,
     fmt_num,
+    is_excess_decimal_tx,
     parse_chat_intent,
 )
 
@@ -48,6 +49,15 @@ def test_parse_rich_intents():
 def test_parse_rejects_invalid():
     for bad in [None, "", "   ", "+0", "-0.0", "+1.23", "+10USDT", "+1000000000000000", "hello", "100", "发下地址", "地址 0"]:
         assert parse_chat_intent(bad) is None
+
+
+def test_excess_decimal_detection():
+    assert is_excess_decimal_tx("+10.25") is True
+    assert is_excess_decimal_tx("－0.12 货款") is True
+    assert is_excess_decimal_tx("+10.5") is False
+    assert is_excess_decimal_tx("+10.50") is False
+    assert is_excess_decimal_tx("+10USDT") is False
+    assert is_excess_decimal_tx("hello") is False
 
 
 def test_formatting_and_html_receipt():

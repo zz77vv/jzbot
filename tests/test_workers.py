@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import SendMessage
 
 from ledgerflow.repository import LedgerRepository
@@ -66,5 +66,22 @@ async def test_announcement_dispatcher_sent_and_uncertain(tmp_path: Path):
         assert await disp.step_once() is False
         counts = repo.get_announcement_counts(ann_id)
         assert counts["sent"] == 1 and counts["uncertain"] == 1
+    finally:
+        repo.close()
+
+
+@pytest.mark.asyncio
+async def test_receipt_forbidden_drops_permanently(tmp_path: Path):
+    repo = LedgerRepository(tmp_path / "lf.db")
+    try:
+        repo.upsert_link("L1", 1, True)
+        repo.post_entry(owner_id=1, chat_id=10, tg_msg_id=1, link_id="L1", kind="in", amount_tenths=100)
+        err = TelegramForbiddenError(method=SendMessage(chat_id=10, text="x"), message="Forbidden: bot was blocked by the user")
+        bot = SimpleNamespace(send_message=AsyncMock(side_effect=err), pin_chat_message=AsyncMock())
+        disp = ReceiptDispatcher(repo, bot)
+        assert await disp.flush_due_once() == 0
+        pending, cnt = repo.list_pending_receipts(1)
+        assert cnt == 0 and pending == []
+        assert repo.get_due_receipts() == []
     finally:
         repo.close()

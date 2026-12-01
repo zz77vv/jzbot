@@ -7,7 +7,7 @@ import logging
 import secrets
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 10
 CONFIRM_TTL = 300.0
+PROMPT_TTL = 300.0
 MAX_TOKENS = 16
 MAX_ANNOUNCE_UTF16 = 2000
 MAX_ANNOUNCE_TARGETS = 1000
@@ -62,6 +63,7 @@ class PendingPrompt:
     kind: str  # "alias" | "tags" | "adjust" | "announce_body" | "pay_addr" | "pay_photo" | "pay_note"
     target_chat_id: int = 0
     extra: str = ""
+    created_at: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -110,6 +112,15 @@ def create_admin_router(
             settle_tokens.pop(k, None)
         while len(settle_tokens) > MAX_TOKENS:
             settle_tokens.popitem(last=False)
+
+    def get_active_prompt(owner_id: int) -> PendingPrompt | None:
+        prompt = prompts.get(owner_id)
+        if prompt is None:
+            return None
+        if time.monotonic() - prompt.created_at > PROMPT_TTL:
+            prompts.pop(owner_id, None)
+            return None
+        return prompt
 
     def render_home(owner_id: int) -> tuple[str, InlineKeyboardMarkup]:
         return render_home_view(repo.get_dashboard(owner_id, tz_offset), repo.currency_unit)
@@ -189,7 +200,7 @@ def create_admin_router(
         owner_id = message.from_user.id
         if not repo.is_owner(owner_id):
             return
-        prompt = prompts.get(owner_id)
+        prompt = get_active_prompt(owner_id)
         if not prompt or prompt.kind != "pay_photo":
             return
         prompts.pop(owner_id, None)
@@ -206,7 +217,7 @@ def create_admin_router(
         if not repo.is_owner(owner_id):
             return
         raw = message.text.strip()
-        prompt = prompts.get(owner_id)
+        prompt = get_active_prompt(owner_id)
         if prompt is None:
             return
 
@@ -325,7 +336,7 @@ def create_admin_router(
             return
 
         if act == "tags":
-            tags = repo.list_owner_tags(owner_id)
+            tags = [t for t in repo.list_owner_tags(owner_id) if len(f"lst:tag:{t}:0".encode("utf-8")) <= 64]
             if not tags:
                 await cb.answer("尚未设置任何客户标签，请先进入客户详情页添加。", show_alert=True)
                 return

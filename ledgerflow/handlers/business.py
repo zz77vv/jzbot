@@ -9,7 +9,7 @@ from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BusinessConnection, Message, ReplyParameters
 
-from ledgerflow.domain import esc, fmt_money, parse_chat_intent
+from ledgerflow.domain import esc, fmt_money, is_excess_decimal_tx, parse_chat_intent
 from ledgerflow.emojis import BOLT, CASH, DOWN, INFO, UP, WARN, tg_emoji
 from ledgerflow.handlers import send_payment_card
 from ledgerflow.repository import LedgerRepository
@@ -107,6 +107,17 @@ def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, 
 
         intent = parse_chat_intent(message.text)
         if intent is None:
+            if is_excess_decimal_tx(message.text):
+                try:
+                    await bot.send_message(
+                        chat_id=chat.id,
+                        text=f"{tg_emoji(WARN)} 金额最多支持 1 位小数（如 <code>+10.5</code>），本次未记账，请重新输入。",
+                        parse_mode=ParseMode.HTML,
+                        business_connection_id=link_id,
+                        reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+                    )
+                except TelegramAPIError:
+                    pass
             return
 
         if intent.kind == "query":

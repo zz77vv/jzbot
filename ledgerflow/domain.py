@@ -23,6 +23,7 @@ MAX_NOTE_LEN = 80
 #   -20.5 结账      -> withdraw 20.5 with note "结账"
 # Requires whitespace or Chinese char before optional note so "+10USDT" or "+1.23" are never misparsed!
 _TX_RE = re.compile(r"^([+-])(\d+)(?:\.(\d)0?)?(?:(?:\s+|(?=[\u4e00-\u9fff]))(.+))?$", re.DOTALL)
+_EXCESS_DECIMAL_RE = re.compile(r"^[+-]\d+\.\d{2,}(?:(?:\s+|(?=[\u4e00-\u9fff])).*)?$", re.DOTALL)
 _PAY_RE = re.compile(r"^地址(?:\s+(\d+)(?:\.(\d)0?)?)?$")
 
 IntentKind = Literal["in", "out", "undo", "query", "settle", "pay"]
@@ -87,6 +88,16 @@ def parse_chat_intent(text: str | None) -> ParsedIntent | None:
         amount_tenths=tenths,
         note=note,
     )
+
+
+def is_excess_decimal_tx(text: str | None) -> bool:
+    """判断输入是否为超过 1 位小数的无效记账指令（如 +10.25），用于给出明确提醒。"""
+    if not text:
+        return False
+    s = text.strip().replace("＋", "+").replace("－", "-").replace("．", ".")
+    if not s or _TX_RE.match(s):
+        return False
+    return bool(_EXCESS_DECIMAL_RE.match(s))
 
 
 def fmt_num(tenths: int) -> str:

@@ -118,7 +118,11 @@ class ReceiptDispatcher:
             delay = _receipt_retry_delay(item.attempts)
             self.repo.mark_receipt_retry(item.id, delay, f"BadRequest: {exc}")
             return False
-        except (TelegramForbiddenError, TelegramAPIError, Exception) as exc:
+        except TelegramForbiddenError as exc:
+            self.repo.mark_receipt_dead(item.id, item.owner_id, str(exc))
+            logger.warning("Receipt #%s dropped permanently (forbidden): %s", item.id, exc)
+            return False
+        except (TelegramAPIError, Exception) as exc:
             delay = _receipt_retry_delay(item.attempts)
             self.repo.mark_receipt_retry(item.id, delay, f"{type(exc).__name__}: {exc}")
             logger.warning("Receipt #%s delivery failed (attempt %s): %s", item.id, item.attempts + 1, exc)

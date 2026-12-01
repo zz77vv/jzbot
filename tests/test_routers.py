@@ -281,6 +281,42 @@ async def test_payment_card_admin_and_business_triggers(tmp_path: Path):
         assert len(fallback_calls) == 1
         assert fallback_calls[0].chat_id == 20
         assert "TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd" in fallback_calls[0].text
+
+        # Expired prompt does not overwrite contact alias
+        bot.session.make_request.side_effect = None
+        bot.session.make_request.return_value = SimpleNamespace(message_id=99)
+        await dp.feed_update(bot, cb(14, "alias:20", 21))
+        import ledgerflow.handlers.admin as admin_mod
+        old_ttl = admin_mod.PROMPT_TTL
+        admin_mod.PROMPT_TTL = -1.0
+        try:
+            await dp.feed_update(bot, priv_msg(15, 22, text="误改别名"))
+            assert repo.get_contact(1, 20).alias is None
+        finally:
+            admin_mod.PROMPT_TTL = old_ttl
+
+        # Excess decimal input in business chat replies with warning and does not post entry
+        bot.session.make_request.reset_mock()
+        bot.session.make_request.side_effect = None
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 16,
+                    "business_message": {
+                        "business_connection_id": "L1",
+                        "message_id": 203,
+                        "date": 1700000000,
+                        "chat": {"id": 20, "type": "private"},
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "text": "+10.25 货款",
+                    },
+                }
+            ),
+        )
+        assert repo.get_contact(1, 20).balance_tenths == -640
+        warn_calls = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "SendMessage"]
+        assert len(warn_calls) == 1 and "1 位小数" in warn_calls[0].text
     finally:
         await bot.session.close()
         repo.close()
