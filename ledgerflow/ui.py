@@ -109,7 +109,7 @@ def render_home_view(d: DashboardStats, unit: str = "USDT") -> tuple[str, Inline
     net = d.positive_sum + d.debt_sum
     net_sign = "+" if net > 0 else ""
     text = (
-        f"{tg_emoji(DIAMOND)} <b>云雀记账机器人</b>  ·  <i>财务总控台</i>\n\n"
+        f"{tg_emoji(DIAMOND)} <b>木函记账</b>  ·  <i>财务总控台</i>\n\n"
         f"<blockquote><b>{tg_emoji(CASH)} 资产总览</b>\n"
         f"客户预存　<code>+{fmt_money(d.positive_sum, unit)}</code>  ({d.positive_count}人)\n"
         f"客户未结　<code>{fmt_money(d.debt_sum, unit)}</code>  ({d.debt_count}人)\n"

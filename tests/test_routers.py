@@ -44,7 +44,7 @@ def test_routers_wire_into_dispatcher_and_render_statement(tmp_path: Path):
         assert "#1" not in card
 
         home_txt, home_kb = render_home_view(repo.get_dashboard(1))
-        assert "云雀记账机器人" in home_txt
+        assert "木函记账" in home_txt
         assert "客户预存" in home_txt
         assert "客户未结" in home_txt
         assert "账面净额" in home_txt
