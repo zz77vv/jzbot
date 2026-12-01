@@ -39,12 +39,14 @@ def test_routers_wire_into_dispatcher_and_render_statement(tmp_path: Path):
         card = render_statement_card(repo, 1, 20)
         assert "50 USDT" in card
         assert "测试单" in card
-        assert "<blockquote expandable>" in card
+        assert "<table>" in card
+        assert "<details>" in card
         assert '<tg-emoji emoji-id="' in card
         assert "#1" not in card
 
         home_txt, home_kb = render_home_view(repo.get_dashboard(1))
         assert "木函记账" in home_txt
+        assert "<table>" in home_txt
         assert "客户预存" in home_txt
         assert "客户未结" in home_txt
         assert "账面净额" in home_txt
@@ -70,7 +72,8 @@ def test_routers_wire_into_dispatcher_and_render_statement(tmp_path: Path):
         c = repo.get_contact(1, 20)
         txs, _ = repo.get_journal(1, 20, limit=3)
         dt_txt, dt_kb = render_contact_detail_view(c, txs, "lst:all:0")
-        assert "<blockquote expandable>" in dt_txt
+        assert "<table>" in dt_txt
+        assert "<details>" in dt_txt
         assert "#1" in dt_txt
         assert any("发收款卡" in b.text for row in dt_kb.inline_keyboard for b in row)
         assert all("撤销" not in b.text and "导出" not in b.text and "归档" not in b.text for row in dt_kb.inline_keyboard for b in row)
@@ -442,8 +445,8 @@ async def test_admin_guards_invalid_callback_and_link_cache(tmp_path: Path):
                 }
             ),
         )
-        sent_msgs = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "SendMessage"]
-        assert sent_msgs and "预览已截断" in sent_msgs[-1].text and len(sent_msgs[-1].text) <= 4096
+        sent_msgs = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "SendRichMessage"]
+        assert sent_msgs and "预览已截断" in sent_msgs[-1].rich_message.html and len(sent_msgs[-1].rich_message.html) <= 4096
     finally:
         await bot.session.close()
         repo.close()

@@ -15,7 +15,7 @@ from aiogram import Bot, F, Router
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InputRichMessage, Message
 
 from ledgerflow.domain import esc, fmt_money, parse_chat_intent
 from ledgerflow.emojis import ANNOUNCE, CHAT, CLIP, EDIT, HOME, NO, OK, PAY, TAG, TRASH, WARN, tg_emoji
@@ -160,12 +160,13 @@ def create_admin_router(
         return any(k in msg for k in ("icon", "emoji", "premium", "forbidden"))
 
     async def send_html(message: Message, text: str, kb: InlineKeyboardMarkup) -> None:
+        rich = InputRichMessage(html=text)
         try:
-            await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            await message.bot.send_rich_message(chat_id=message.chat.id, rich_message=rich, reply_markup=kb)
         except TelegramBadRequest as exc:
             if _is_icon_rejected(exc):
                 logger.warning("Button custom emoji rejected on send, falling back: %s", exc)
-                await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=strip_button_icons(kb))
+                await message.bot.send_rich_message(chat_id=message.chat.id, rich_message=rich, reply_markup=strip_button_icons(kb))
             else:
                 raise
 
@@ -173,8 +174,9 @@ def create_admin_router(
         if answer:
             await cb.answer()
         if cb.message:
+            rich = InputRichMessage(html=text)
             try:
-                await cb.message.edit_text(text=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                await cb.message.edit_text(rich_message=rich, reply_markup=kb)
             except TelegramBadRequest as exc:
                 low = str(exc).lower()
                 if "message is not modified" in low:
@@ -182,7 +184,7 @@ def create_admin_router(
                 if _is_icon_rejected(exc):
                     logger.warning("Button custom emoji rejected on edit, falling back: %s", exc)
                     try:
-                        await cb.message.edit_text(text=text, parse_mode=ParseMode.HTML, reply_markup=strip_button_icons(kb))
+                        await cb.message.edit_text(rich_message=rich, reply_markup=strip_button_icons(kb))
                     except TelegramBadRequest as exc2:
                         if "message is not modified" not in str(exc2).lower():
                             raise
@@ -231,7 +233,7 @@ def create_admin_router(
         file_id = message.photo[-1].file_id
         profile = repo.upsert_payment_profile(owner_id, photo_file_id=file_id)
         text, kb = render_payment_settings_view(profile)
-        await send_html(message, f"<i>已保存收款截图</i>\n\n{text}", kb)
+        await send_html(message, f"<p><i>已保存收款截图</i></p>{text}", kb)
 
     @router.message(F.chat.type == ChatType.PRIVATE, F.text)
     async def on_text_input(message: Message) -> None:
@@ -274,7 +276,7 @@ def create_admin_router(
                 await message.answer("金额超出安全范围，请重新输入。")
                 return
             text, kb = render_contact_card(owner_id, prompt.target_chat_id)
-            await send_html(message, f"<i>已记录后台调账</i>\n\n{text}", kb)
+            await send_html(message, f"<p><i>已记录后台调账</i></p>{text}", kb)
             return
 
         if prompt.kind == "announce_body":
@@ -301,10 +303,10 @@ def create_admin_router(
             top5 = "、".join(esc(c.label) for c in targets[:5])
             preview_body = message.text[:600] + ("…（预览已截断）" if len(message.text) > 600 else "")
             preview = (
-                f"{tg_emoji(ANNOUNCE)} <b>定向通知预览</b>  ·  <i>5 分钟内有效</i>\n\n"
-                f"<blockquote>目标人数　<b><code>{len(targets)}</code></b> 人\n"
-                f"前 5 位　{top5}</blockquote>\n\n"
-                f"<blockquote><b>正文内容</b>\n{esc(preview_body)}</blockquote>"
+                f"<h3>{tg_emoji(ANNOUNCE)} 定向通知预览 · 5 分钟内有效</h3>"
+                f"<table><tr><td><b>目标人数</b></td><td><b><code>{len(targets)}</code></b> 人</td></tr>"
+                f"<tr><td><b>前 5 位</b></td><td>{top5}</td></tr></table>"
+                f"<p><b>正文内容</b><br>{esc(preview_body)}</p>"
             )
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[[btn_success("确认发送", "ann:confirm", icon=OK), btn_danger("取消", "home", icon=NO)]]
@@ -319,7 +321,7 @@ def create_admin_router(
             prompts.pop(owner_id, None)
             profile = repo.upsert_payment_profile(owner_id, address=raw)
             text, kb = render_payment_settings_view(profile)
-            await send_html(message, f"<i>已更新收款地址</i>\n\n{text}", kb)
+            await send_html(message, f"<p><i>已更新收款地址</i></p>{text}", kb)
             return
 
         if prompt.kind == "pay_note":
@@ -327,7 +329,7 @@ def create_admin_router(
             val = "" if raw in ("清除", "清空", "-") else raw[:200]
             profile = repo.upsert_payment_profile(owner_id, footer_note=val)
             text, kb = render_payment_settings_view(profile)
-            await send_html(message, f"<i>已更新底部说明</i>\n\n{text}", kb)
+            await send_html(message, f"<p><i>已更新底部说明</i></p>{text}", kb)
             return
 
         if prompt.kind == "pay_photo":

@@ -8,7 +8,7 @@ from collections.abc import Callable
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BusinessConnection, Message, ReplyParameters
+from aiogram.types import BusinessConnection, InputRichMessage, Message, ReplyParameters
 
 from ledgerflow.domain import esc, fmt_money, is_excess_decimal_tx, parse_chat_intent
 from ledgerflow.emojis import BOLT, CASH, DOWN, INFO, UP, WARN, tg_emoji
@@ -24,22 +24,28 @@ def render_statement_card(repo: LedgerRepository, owner_id: int, chat_id: int, t
     c = repo.get_contact(owner_id, chat_id)
     unit = repo.currency_unit
     if not c or not c.has_ledger:
-        return f"{tg_emoji(CASH)} <b>客户对账单</b>\n\n<blockquote>当前余额　<b><code>0 {esc(unit)}</code></b>\n<i>暂无记账流水</i></blockquote>"
+        return (
+            f"<h3>{tg_emoji(CASH)} 客户对账单</h3>"
+            f"<table><tr><td><b>当前余额</b></td><td><b><code>0 {esc(unit)}</code></b></td></tr></table>"
+            "<p><i>暂无记账流水</i></p>"
+        )
 
     txs, total = repo.get_journal(owner_id, chat_id, limit=8, offset=0)
     bal_sign = "+" if c.balance_tenths > 0 else ""
     tag_line = ("  " + " ".join(f"<code>#{esc(t)}</code>" for t in c.tags)) if c.tags else ""
     summary = (
-        f"{tg_emoji(CASH)} <b>{esc(c.label)}</b>{tag_line}\n\n"
-        "<blockquote><b>账本摘要</b>\n"
-        f"当前余额　<u><b><code>{bal_sign}{fmt_money(c.balance_tenths, unit)}</code></b></u>\n"
-        f"{tg_emoji(UP)} 累计入账 <code>+{fmt_money(c.total_in_tenths, unit)}</code>  ·  {tg_emoji(DOWN)} 累计出账 <code>-{fmt_money(c.total_out_tenths, unit)}</code></blockquote>"
+        f"<h3>{tg_emoji(CASH)} {esc(c.label)}{tag_line}</h3>"
+        "<table>"
+        f"<tr><td><b>当前余额</b></td><td><u><b><code>{bal_sign}{fmt_money(c.balance_tenths, unit)}</code></b></u></td></tr>"
+        f"<tr><td><b>累计入账</b></td><td><code>+{fmt_money(c.total_in_tenths, unit)}</code></td></tr>"
+        f"<tr><td><b>累计出账</b></td><td><code>-{fmt_money(c.total_out_tenths, unit)}</code></td></tr>"
+        "</table>"
     )
     if not txs:
-        return summary + "\n\n<blockquote><i>暂无流水记录</i></blockquote>"
+        return summary + "<p><i>暂无流水记录</i></p>"
 
-    tx_lines = "\n".join(format_tx_line(tx, unit, tz_offset, show_id=False) for tx in txs)
-    return summary + f"\n\n<blockquote expandable><b>最近 {len(txs)} 笔流水（共 {total} 笔 · 点击展开）</b>\n{tx_lines}</blockquote>"
+    tx_lines = "<br>".join(format_tx_line(tx, unit, tz_offset, show_id=False) for tx in txs)
+    return summary + f"<details><summary>最近 {len(txs)} 笔流水（共 {total} 笔）</summary><p>{tx_lines}</p></details>"
 
 
 def create_business_router(
@@ -141,10 +147,9 @@ def create_business_router(
         if intent.kind == "query":
             card = render_statement_card(repo, owner_id, chat.id, tz_offset)
             try:
-                await bot.send_message(
+                await bot.send_rich_message(
                     chat_id=chat.id,
-                    text=card,
-                    parse_mode=ParseMode.HTML,
+                    rich_message=InputRichMessage(html=card),
                     business_connection_id=link_id,
                     reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
                 )
