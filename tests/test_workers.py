@@ -148,3 +148,19 @@ async def test_announcement_retry_after_exhausted_and_bad_request_keeps_link(tmp
         assert repo.get_announcement_counts(ann2)["failed"] == 2
     finally:
         repo.close()
+
+
+@pytest.mark.asyncio
+async def test_receipt_permanent_bad_request_drops_permanently(tmp_path: Path):
+    repo = LedgerRepository(tmp_path / "lf.db")
+    try:
+        repo.upsert_link("L1", 1, True)
+        repo.post_entry(owner_id=1, chat_id=10, tg_msg_id=1, link_id="L1", kind="in", amount_tenths=100)
+        err = TelegramBadRequest(method=SendMessage(chat_id=10, text="x"), message="Bad Request: chat not found")
+        bot = SimpleNamespace(send_message=AsyncMock(side_effect=err), pin_chat_message=AsyncMock())
+        disp = ReceiptDispatcher(repo, bot)
+        assert await disp.flush_due_once() == 0
+        pending, cnt = repo.list_pending_receipts(1)
+        assert cnt == 0 and pending == []
+    finally:
+        repo.close()

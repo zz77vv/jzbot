@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 RECEIPT_BACKOFF = (10.0, 30.0, 120.0, 300.0)
 ANNOUNCE_PACE_SECONDS = 1.2
 MAX_RETRY_AFTER = 3
+MAX_RECEIPT_ATTEMPTS = 24
+_PERMANENT_BAD_REQUEST_HINTS = ("chat not found", "user is deactivated", "peer_id_invalid", "message is too long")
 
 
 def _receipt_retry_delay(attempts: int) -> float:
@@ -115,6 +117,10 @@ class ReceiptDispatcher:
                         self.repo.switch_receipt_link(item.id, alt_id)
                         logger.info("Receipt #%s switched to newer business link %s", item.id, alt_id)
                         break
+            elif any(h in low for h in _PERMANENT_BAD_REQUEST_HINTS) or item.attempts + 1 >= MAX_RECEIPT_ATTEMPTS:
+                self.repo.mark_receipt_dead(item.id, item.owner_id, f"BadRequest: {exc}")
+                logger.warning("Receipt #%s dropped permanently (bad request): %s", item.id, exc)
+                return False
             delay = _receipt_retry_delay(item.attempts)
             self.repo.mark_receipt_retry(item.id, delay, f"BadRequest: {exc}")
             return False
@@ -215,6 +221,8 @@ class AnnouncementDispatcher:
                 rights = getattr(info, "rights", None)
                 if rights is not None and getattr(rights, "can_reply", True) is False:
                     continue
+                if len(self._link_cache) >= 2000:
+                    self._link_cache.clear()
                 self._link_cache[owner_id] = (link_id, now)
                 return link_id
             except (TelegramBadRequest, TelegramForbiddenError):

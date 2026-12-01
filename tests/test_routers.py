@@ -333,7 +333,7 @@ async def test_admin_guards_invalid_callback_and_link_cache(tmp_path: Path):
         receipts = ReceiptDispatcher(repo, bot)
         announcer = AnnouncementDispatcher(repo, bot)
         dp = Dispatcher()
-        dp.include_router(create_business_router(repo, receipts))
+        dp.include_router(create_business_router(repo, receipts, on_link_change=announcer.invalidate_link))
         dp.include_router(create_admin_router(repo, receipts, announcer, tmp_path / "bak", admin_ids=frozenset({1})))
 
         def cb_as(uid: int, user_id: int, data: str, mid: int) -> Update:
@@ -402,6 +402,48 @@ async def test_admin_guards_invalid_callback_and_link_cache(tmp_path: Path):
                 ),
             )
         assert calls == 1
+
+        # Business connection update invalidates announcer._link_cache immediately
+        announcer._link_cache[1] = ("L1", 9999999999.0)
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 8,
+                    "business_connection": {
+                        "id": "L1_NEW",
+                        "user": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "user_chat_id": 1,
+                        "date": 1700000000,
+                        "is_enabled": True,
+                    },
+                }
+            ),
+        )
+        assert 1 not in announcer._link_cache
+
+        # Long announcement with special HTML chars truncates preview safely
+        repo.post_entry(owner_id=1, chat_id=20, tg_msg_id=99, link_id="L1", kind="in", amount_tenths=100)
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(bot, cb_as(9, 1, "ann:pick:all", 15))
+        long_body = "<&>" * 600  # 1800 chars, escaped would exceed 4096 if not truncated
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 10,
+                    "message": {
+                        "message_id": 103,
+                        "date": 1700000000,
+                        "chat": {"id": 1, "type": "private"},
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "text": long_body,
+                    },
+                }
+            ),
+        )
+        sent_msgs = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "SendMessage"]
+        assert sent_msgs and "预览已截断" in sent_msgs[-1].text and len(sent_msgs[-1].text) <= 4096
     finally:
         await bot.session.close()
         repo.close()

@@ -197,7 +197,9 @@ def create_admin_router(
             await bot.send_message(chat_id=chat_id, text=".", business_connection_id=link_id, disable_notification=True)
             return (True, "已发送静默定位点号")
         except (TelegramBadRequest, TelegramForbiddenError) as exc:
-            announcer.invalidate_link(owner_id)
+            low = str(exc).lower()
+            if "business" in low or "connection" in low:
+                announcer.invalidate_link(owner_id)
             return (False, f"定位失败：{exc}")
         except TelegramAPIError as exc:
             return (False, f"定位失败：{exc}")
@@ -297,11 +299,12 @@ def create_admin_router(
             prune_state()
             ann_drafts[owner_id] = draft
             top5 = "、".join(esc(c.label) for c in targets[:5])
+            preview_body = message.text[:600] + ("…（预览已截断）" if len(message.text) > 600 else "")
             preview = (
                 f"{tg_emoji(ANNOUNCE)} <b>定向通知预览</b>  ·  <i>5 分钟内有效</i>\n\n"
                 f"<blockquote>目标人数　<b><code>{len(targets)}</code></b> 人\n"
                 f"前 5 位　{top5}</blockquote>\n\n"
-                f"<blockquote><b>正文内容</b>\n{esc(message.text)}</blockquote>"
+                f"<blockquote><b>正文内容</b>\n{esc(preview_body)}</blockquote>"
             )
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[[btn_success("确认发送", "ann:confirm", icon=OK), btn_danger("取消", "home", icon=NO)]]
@@ -712,7 +715,9 @@ def create_admin_router(
                 repo.log_audit(owner_id, "send_payment", cid, f"due={due_tenths}")
                 await cb.answer("已发送收款卡片")
             except (TelegramBadRequest, TelegramForbiddenError) as exc:
-                announcer.invalidate_link(owner_id)
+                low = str(exc).lower()
+                if "business" in low or "connection" in low:
+                    announcer.invalidate_link(owner_id)
                 await cb.answer(f"发送失败：{exc}", show_alert=True)
             except TelegramAPIError as exc:
                 await cb.answer(f"发送失败：{exc}", show_alert=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType, ParseMode
@@ -41,7 +42,12 @@ def render_statement_card(repo: LedgerRepository, owner_id: int, chat_id: int, t
     return summary + f"\n\n<blockquote expandable><b>最近 {len(txs)} 笔流水（共 {total} 笔 · 点击展开）</b>\n{tx_lines}</blockquote>"
 
 
-def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, tz_offset: int = 8) -> Router:
+def create_business_router(
+    repo: LedgerRepository,
+    receipts: ReceiptDispatcher,
+    tz_offset: int = 8,
+    on_link_change: Callable[[int], None] | None = None,
+) -> Router:
     router = Router(name="business")
     profile_cache: dict[tuple[int, int], tuple[str | None, str | None, str | None]] = {}
     link_cache: dict[str, tuple[int, bool]] = {}
@@ -55,6 +61,8 @@ def create_business_router(repo: LedgerRepository, receipts: ReceiptDispatcher, 
         if len(link_cache) >= 2000:
             link_cache.clear()
         link_cache[event.id] = (event.user.id, enabled)
+        if on_link_change is not None:
+            on_link_change(event.user.id)
         logger.info("Business link %s updated for owner %s (enabled=%s)", event.id, event.user.id, event.is_enabled)
         if event.is_enabled and repo.mark_welcomed(event.user.id):
             try:

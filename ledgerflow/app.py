@@ -47,7 +47,7 @@ async def run_async(cfg: AppConfig) -> None:
     receipts = ReceiptDispatcher(repo, bot)
     announcer = AnnouncementDispatcher(repo, bot)
 
-    dp.include_router(create_business_router(repo, receipts, cfg.tz_offset_hours))
+    dp.include_router(create_business_router(repo, receipts, cfg.tz_offset_hours, on_link_change=announcer.invalidate_link))
     dp.include_router(
         create_admin_router(repo, receipts, announcer, cfg.backup_dir, cfg.tz_offset_hours, admin_ids=cfg.admin_ids)
     )
