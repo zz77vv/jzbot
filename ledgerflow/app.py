@@ -70,7 +70,6 @@ async def run_async(cfg: AppConfig) -> None:
             repo,
             receipts,
             cfg.tz_offset_hours,
-            on_link_change=announcer.invalidate_link,
             link_cache=link_cache,
         )
     )

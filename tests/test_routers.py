@@ -600,6 +600,161 @@ async def test_forwarded_message_ignored_and_quick_adjust_double_click_idempoten
             )
         # 500 + 100 = 600，绝不是 700
         assert repo.get_contact(1, 20).balance_tenths == 600
+
+        # 文本调账完成后，旧调账卡片上的快捷按钮令牌必须同步作废，防止误触重复调账
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 6,
+                    "callback_query": {
+                        "id": "cb_adj_open_2",
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "chat_instance": "ci",
+                        "data": "adj:20",
+                        "message": {"message_id": 11, "date": 1700000000, "chat": {"id": 1, "type": "private"}, "text": "x"},
+                    },
+                }
+            ),
+        )
+        edits2 = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "EditMessageText"]
+        stale_qadj_cb = edits2[-1].reply_markup.inline_keyboard[0][0].callback_data
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 7,
+                    "message": {
+                        "message_id": 503,
+                        "date": 1700000000,
+                        "chat": {"id": 1, "type": "private"},
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "text": "+25 文本调账",
+                    },
+                }
+            ),
+        )
+        assert repo.get_contact(1, 20).balance_tenths == 850
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 8,
+                    "callback_query": {
+                        "id": "cb_stale_qadj",
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "chat_instance": "ci",
+                        "data": stale_qadj_cb,
+                        "message": {"message_id": 11, "date": 1700000000, "chat": {"id": 1, "type": "private"}, "text": "x"},
+                    },
+                }
+            ),
+        )
+        assert repo.get_contact(1, 20).balance_tenths == 850
+
+        # 收款地址修改端到端：已有截图 -> 更换新 TRC20 地址 -> 二次确认自动清除旧截图并弹窗提醒；过期令牌被拒
+        repo.upsert_payment_profile(1, address="TJE9CusUhfhKdPrCa5z1HfVJRWegG38LQd", photo_file_id="OLD_QR")
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 9,
+                    "callback_query": {
+                        "id": "cb_pay_addr_chg",
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "chat_instance": "ci",
+                        "data": "pay:addr",
+                        "message": {"message_id": 12, "date": 1700000000, "chat": {"id": 1, "type": "private"}, "text": "x"},
+                    },
+                }
+            ),
+        )
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 10,
+                    "message": {
+                        "message_id": 504,
+                        "date": 1700000000,
+                        "chat": {"id": 1, "type": "private"},
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "text": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+                    },
+                }
+            ),
+        )
+        confirm_sends = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "SendRichMessage"]
+        assert "自动清除旧截图" in confirm_sends[-1].rich_message.html
+        ok_cb = confirm_sends[-1].reply_markup.inline_keyboard[0][0].callback_data
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 11,
+                    "callback_query": {
+                        "id": "cb_pay_addr_ok",
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "chat_instance": "ci",
+                        "data": ok_cb,
+                        "message": {"message_id": 13, "date": 1700000000, "chat": {"id": 1, "type": "private"}, "text": "x"},
+                    },
+                }
+            ),
+        )
+        prof_after = repo.get_payment_profile(1)
+        assert prof_after and prof_after.address == "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" and prof_after.photo_file_id is None
+        ans_calls = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "AnswerCallbackQuery"]
+        assert ans_calls and "自动清除原截图" in (ans_calls[-1].text or "") and ans_calls[-1].show_alert is True
+
+        # 过期令牌再次提交必须被拒
+        bot.session.make_request.reset_mock()
+        await dp.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 12,
+                    "callback_query": {
+                        "id": "cb_pay_addr_expired",
+                        "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "chat_instance": "ci",
+                        "data": "pay:addr_ok:expiredtok",
+                        "message": {"message_id": 13, "date": 1700000000, "chat": {"id": 1, "type": "private"}, "text": "x"},
+                    },
+                }
+            ),
+        )
+        ans_exp = [c.args[1] for c in bot.session.make_request.call_args_list if type(c.args[1]).__name__ == "AnswerCallbackQuery"]
+        assert ans_exp and "过期或无效" in (ans_exp[-1].text or "")
+
+        # 共享缓存验证：business_connection 更新后保留新连接缓存，同时失效 owner_live
+        from ledgerflow.workers import BusinessLinkCache
+
+        shared_cache = BusinessLinkCache()
+        shared_cache.set_live_link(1, "L1")
+        r2 = ReceiptDispatcher(repo, bot, link_cache=shared_cache)
+        dp2 = Dispatcher()
+        dp2.include_router(create_business_router(repo, r2, on_link_change=shared_cache.invalidate_owner, link_cache=shared_cache))
+        await dp2.feed_update(
+            bot,
+            Update.model_validate(
+                {
+                    "update_id": 13,
+                    "business_connection": {
+                        "id": "L_FRESH",
+                        "user": {"id": 1, "is_bot": False, "first_name": "Owner"},
+                        "user_chat_id": 1,
+                        "date": 1700000000,
+                        "is_enabled": True,
+                    },
+                }
+            ),
+        )
+        assert shared_cache.get_link("L_FRESH") == (1, True)
+        assert shared_cache.get_live_link(1) is None
     finally:
         await bot.session.close()
         repo.close()

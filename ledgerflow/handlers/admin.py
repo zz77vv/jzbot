@@ -276,14 +276,15 @@ def create_admin_router(
         owner_id = message.from_user.id
         if not repo.is_owner(owner_id):
             return
-        prompt = get_active_prompt(owner_id)
-        if not prompt or prompt.kind != "pay_photo":
-            return
-        prompts.pop(owner_id, None)
-        file_id = message.photo[-1].file_id
-        profile = repo.upsert_payment_profile(owner_id, photo_file_id=file_id)
-        text, kb = render_payment_settings_view(profile)
-        await send_html(message, f"<p><i>已保存收款截图</i></p>{text}", kb)
+        async with get_owner_lock(owner_id):
+            prompt = get_active_prompt(owner_id)
+            if not prompt or prompt.kind != "pay_photo":
+                return
+            prompts.pop(owner_id, None)
+            file_id = message.photo[-1].file_id
+            profile = repo.upsert_payment_profile(owner_id, photo_file_id=file_id)
+            text, kb = render_payment_settings_view(profile)
+            await send_html(message, f"<p><i>已保存收款截图</i></p>{text}", kb)
 
     @router.message(F.chat.type == ChatType.PRIVATE, F.text)
     async def on_text_input(message: Message) -> None:
@@ -293,129 +294,135 @@ def create_admin_router(
         if not repo.is_owner(owner_id):
             return
         raw = message.text.strip()
-        prompt = get_active_prompt(owner_id)
-        if prompt is None:
-            return
-
-        if prompt.kind == "alias":
-            prompts.pop(owner_id, None)
-            val = None if raw in ("清除", "删除", "-") else raw
-            repo.set_alias(owner_id, prompt.target_chat_id, val)
-            text, kb = render_contact_card(owner_id, prompt.target_chat_id)
-            await send_html(message, text, kb)
-            return
-
-        if prompt.kind == "tags":
-            prompts.pop(owner_id, None)
-            tags = [] if raw in ("清除", "清空", "-") else [t for t in raw.replace("，", ",").replace(" ", ",").split(",") if t.strip()]
-            repo.set_tags(owner_id, prompt.target_chat_id, tags)
-            text, kb = render_contact_card(owner_id, prompt.target_chat_id)
-            await send_html(message, text, kb)
-            return
-
-        if prompt.kind == "adjust":
-            intent = parse_chat_intent(raw)
-            if not intent or intent.kind not in ("in", "out"):
-                await message.answer("格式错误，请输入如 <code>+50 补差</code> 或 <code>-20 扣费</code>：", parse_mode=ParseMode.HTML)
+        async with get_owner_lock(owner_id):
+            prompt = get_active_prompt(owner_id)
+            if prompt is None:
                 return
-            prompts.pop(owner_id, None)
-            delta = intent.amount_tenths if intent.kind == "in" else -intent.amount_tenths
-            try:
-                repo.admin_adjust(owner_id=owner_id, chat_id=prompt.target_chat_id, delta_tenths=delta, note=intent.note or "后台调账")
-            except OverflowError:
-                await message.answer("金额超出安全范围，请重新输入。")
-                return
-            text, kb = render_contact_card(owner_id, prompt.target_chat_id)
-            await send_html(message, f"<p><i>已记录后台调账</i></p>{text}", kb)
-            return
 
-        if prompt.kind == "announce_body":
-            if not message.text.strip() or _utf16_len(message.text) > MAX_ANNOUNCE_UTF16:
-                await message.answer("通知正文不能为空，且不能超过 2000 字符，请重新输入。")
+            if prompt.kind == "alias":
+                prompts.pop(owner_id, None)
+                val = None if raw in ("清除", "删除", "-") else raw
+                repo.set_alias(owner_id, prompt.target_chat_id, val)
+                text, kb = render_contact_card(owner_id, prompt.target_chat_id)
+                await send_html(message, text, kb)
                 return
-            prompts.pop(owner_id, None)
-            targets = await asyncio.to_thread(repo.select_announcement_targets, owner_id, prompt.extra)
-            if not targets:
-                await message.answer("该范围内没有可发送的客户。")
-                return
-            if len(targets) > MAX_ANNOUNCE_TARGETS:
-                await message.answer(f"目标人数超过上限（最多 {MAX_ANNOUNCE_TARGETS} 人）。")
-                return
-            draft = AnnounceDraft(
-                target_key=prompt.extra,
-                target_label=_format_target_desc(prompt.extra),
-                body_text=message.text,
-                chat_ids=[c.chat_id for c in targets],
-                created_at=time.monotonic(),
-            )
-            prune_state()
-            ann_drafts[owner_id] = draft
-            top5 = "、".join(esc(c.label) for c in targets[:5])
-            preview_body = message.text[:600] + ("…（预览已截断）" if len(message.text) > 600 else "")
-            preview = (
-                f"<h3>{tg_emoji(ANNOUNCE)} 定向通知预览 · 5 分钟内有效</h3>"
-                f"<table><tr><td><b>目标人数</b></td><td><b><code>{len(targets)}</code></b> 人</td></tr>"
-                f"<tr><td><b>前 5 位</b></td><td>{top5}</td></tr></table>"
-                f"<p><b>正文内容</b><br>{esc(preview_body)}</p>"
-            )
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[[btn_success("确认发送", "ann:confirm", icon=OK), btn_danger("取消", "home", icon=NO)]]
-            )
-            await send_html(message, preview, kb)
-            return
 
-        if prompt.kind == "pay_addr":
-            cur_prof = repo.get_payment_profile(owner_id)
-            network = cur_prof.network if cur_prof else "TRC20"
-            valid, err_msg = validate_payment_address(raw, network)
-            if not valid:
-                await message.answer(f"收款地址校验失败：{err_msg}，请重新发送：")
+            if prompt.kind == "tags":
+                prompts.pop(owner_id, None)
+                tags = [] if raw in ("清除", "清空", "-") else [t for t in raw.replace("，", ",").replace(" ", ",").split(",") if t.strip()]
+                repo.set_tags(owner_id, prompt.target_chat_id, tags)
+                text, kb = render_contact_card(owner_id, prompt.target_chat_id)
+                await send_html(message, text, kb)
                 return
-            prompts.pop(owner_id, None)
-            old_addr = cur_prof.address.strip() if cur_prof else ""
-            had_photo = bool(cur_prof and cur_prof.photo_file_id)
-            prune_tokens(owner_id)
-            tok = secrets.token_hex(6)
-            pay_addr_tokens[tok] = PayAddrToken(
-                owner_id=owner_id,
-                network=network,
-                new_address=raw,
-                old_address=old_addr,
-                had_photo=had_photo,
-                created_at=time.monotonic(),
-            )
-            head, mid, tail = address_checksum_parts(raw)
-            rows_html = (
-                f"<tr><td><b>网络</b></td><td><code>{esc(network)}</code></td></tr>"
-                f"<tr><td><b>原地址</b></td><td>{f'<code>{esc(old_addr)}</code>' if old_addr else '<i>未设置</i>'}</td></tr>"
-                f"<tr><td><b>新地址</b></td><td><u><b><code>{esc(raw)}</code></b></u></td></tr>"
-                f"<tr><td><b>核对码</b></td><td><code>{esc(head)}</code> / <code>{esc(mid)}</code> / <code>{esc(tail)}</code></td></tr>"
-            )
-            warn_photo = (
-                "<p><b>⚠️ 检测到已上传旧收款截图</b>：确认修改地址后将自动清除旧截图，避免旧二维码与新地址不一致，请随后重新上传对应截图。</p>"
-                if (had_photo and old_addr != raw)
-                else ""
-            )
-            confirm_text = (
-                f"<h3>{tg_emoji(WARN)} 确认更新收款地址 · 5 分钟内有效</h3>"
-                f"<table>{rows_html}</table>{warn_photo}"
-            )
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[[btn_danger("确认更新地址", f"pay:addr_ok:{tok}", icon=OK), btn("取消", "pay:menu", icon=NO)]]
-            )
-            await send_html(message, confirm_text, kb)
-            return
 
-        if prompt.kind == "pay_note":
-            prompts.pop(owner_id, None)
-            val = "" if raw in ("清除", "清空", "-") else raw[:200]
-            profile = repo.upsert_payment_profile(owner_id, footer_note=val)
-            text, kb = render_payment_settings_view(profile)
-            await send_html(message, f"<p><i>已更新底部说明</i></p>{text}", kb)
-            return
+            if prompt.kind == "adjust":
+                intent = parse_chat_intent(raw)
+                if not intent or intent.kind not in ("in", "out"):
+                    await message.answer("格式错误，请输入如 <code>+50 补差</code> 或 <code>-20 扣费</code>：", parse_mode=ParseMode.HTML)
+                    return
+                prompts.pop(owner_id, None)
+                # 文本调账生效时作废同客户未使用的快捷调账按钮令牌，防止误触旧消息按钮重复调账
+                for tok_k in [
+                    k for k, v in adjust_tokens.items() if v.owner_id == owner_id and v.chat_id == prompt.target_chat_id
+                ]:
+                    adjust_tokens.pop(tok_k, None)
+                delta = intent.amount_tenths if intent.kind == "in" else -intent.amount_tenths
+                try:
+                    repo.admin_adjust(owner_id=owner_id, chat_id=prompt.target_chat_id, delta_tenths=delta, note=intent.note or "后台调账")
+                except OverflowError:
+                    await message.answer("金额超出安全范围，请重新输入。")
+                    return
+                text, kb = render_contact_card(owner_id, prompt.target_chat_id)
+                await send_html(message, f"<p><i>已记录后台调账</i></p>{text}", kb)
+                return
 
-        if prompt.kind == "pay_photo":
-            await message.answer("请直接发送一张钱包截图图片（不要以文件形式发送），或点击取消。")
+            if prompt.kind == "announce_body":
+                if not message.text.strip() or _utf16_len(message.text) > MAX_ANNOUNCE_UTF16:
+                    await message.answer("通知正文不能为空，且不能超过 2000 字符，请重新输入。")
+                    return
+                prompts.pop(owner_id, None)
+                targets = await asyncio.to_thread(repo.select_announcement_targets, owner_id, prompt.extra)
+                if not targets:
+                    await message.answer("该范围内没有可发送的客户。")
+                    return
+                if len(targets) > MAX_ANNOUNCE_TARGETS:
+                    await message.answer(f"目标人数超过上限（最多 {MAX_ANNOUNCE_TARGETS} 人）。")
+                    return
+                draft = AnnounceDraft(
+                    target_key=prompt.extra,
+                    target_label=_format_target_desc(prompt.extra),
+                    body_text=message.text,
+                    chat_ids=[c.chat_id for c in targets],
+                    created_at=time.monotonic(),
+                )
+                prune_state()
+                ann_drafts[owner_id] = draft
+                top5 = "、".join(esc(c.label) for c in targets[:5])
+                preview_body = message.text[:600] + ("…（预览已截断）" if len(message.text) > 600 else "")
+                preview = (
+                    f"<h3>{tg_emoji(ANNOUNCE)} 定向通知预览 · 5 分钟内有效</h3>"
+                    f"<table><tr><td><b>目标人数</b></td><td><b><code>{len(targets)}</code></b> 人</td></tr>"
+                    f"<tr><td><b>前 5 位</b></td><td>{top5}</td></tr></table>"
+                    f"<p><b>正文内容</b><br>{esc(preview_body)}</p>"
+                )
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[btn_success("确认发送", "ann:confirm", icon=OK), btn_danger("取消", "home", icon=NO)]]
+                )
+                await send_html(message, preview, kb)
+                return
+
+            if prompt.kind == "pay_addr":
+                cur_prof = repo.get_payment_profile(owner_id)
+                network = cur_prof.network if cur_prof else "TRC20"
+                valid, err_msg = validate_payment_address(raw, network)
+                if not valid:
+                    await message.answer(f"收款地址校验失败：{err_msg}，请重新发送：")
+                    return
+                prompts.pop(owner_id, None)
+                old_addr = cur_prof.address.strip() if cur_prof else ""
+                had_photo = bool(cur_prof and cur_prof.photo_file_id)
+                prune_tokens(owner_id)
+                tok = secrets.token_hex(6)
+                pay_addr_tokens[tok] = PayAddrToken(
+                    owner_id=owner_id,
+                    network=network,
+                    new_address=raw,
+                    old_address=old_addr,
+                    had_photo=had_photo,
+                    created_at=time.monotonic(),
+                )
+                head, mid, tail = address_checksum_parts(raw)
+                rows_html = (
+                    f"<tr><td><b>网络</b></td><td><code>{esc(network)}</code></td></tr>"
+                    f"<tr><td><b>原地址</b></td><td>{f'<code>{esc(old_addr)}</code>' if old_addr else '<i>未设置</i>'}</td></tr>"
+                    f"<tr><td><b>新地址</b></td><td><u><b><code>{esc(raw)}</code></b></u></td></tr>"
+                    f"<tr><td><b>核对码</b></td><td><code>{esc(head)}</code> / <code>{esc(mid)}</code> / <code>{esc(tail)}</code></td></tr>"
+                )
+                warn_photo = (
+                    "<p><b>⚠️ 检测到已上传旧收款截图</b>：确认修改地址后将自动清除旧截图，避免旧二维码与新地址不一致，请随后重新上传对应截图。</p>"
+                    if (had_photo and old_addr != raw)
+                    else ""
+                )
+                confirm_text = (
+                    f"<h3>{tg_emoji(WARN)} 确认更新收款地址 · 5 分钟内有效</h3>"
+                    f"<table>{rows_html}</table>{warn_photo}"
+                )
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[btn_danger("确认更新地址", f"pay:addr_ok:{tok}", icon=OK), btn("取消", "pay:menu", icon=NO)]]
+                )
+                await send_html(message, confirm_text, kb)
+                return
+
+            if prompt.kind == "pay_note":
+                prompts.pop(owner_id, None)
+                val = "" if raw in ("清除", "清空", "-") else raw[:200]
+                profile = repo.upsert_payment_profile(owner_id, footer_note=val)
+                text, kb = render_payment_settings_view(profile)
+                await send_html(message, f"<p><i>已更新底部说明</i></p>{text}", kb)
+                return
+
+            if prompt.kind == "pay_photo":
+                await message.answer("请直接发送一张钱包截图图片（不要以文件形式发送），或点击取消。")
 
     async def handle_contact_cb(cb: CallbackQuery, bot: Bot, owner_id: int, act: str, parts: list[str]) -> bool:
         if act == "lst" and len(parts) >= 3:

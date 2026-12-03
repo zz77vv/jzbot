@@ -925,7 +925,8 @@ class LedgerRepository:
             SELECT
                 safe_sum(CASE WHEN j.delta_tenths > 0 THEN j.delta_tenths ELSE 0 END) AS tin,
                 safe_sum(CASE WHEN j.delta_tenths < 0 THEN -j.delta_tenths ELSE 0 END) AS tout,
-                COUNT(*) AS cnt
+                COUNT(*) AS cnt,
+                COUNT(DISTINCT j.chat_id) AS active_c
             FROM journal j
             LEFT JOIN journal v ON v.id = j.voided_by_id
             WHERE {where_sql}
@@ -936,14 +937,7 @@ class LedgerRepository:
         tin = int(main_row["tin"] or 0)
         tout = int(main_row["tout"] or 0)
         tx_cnt = int(main_row["cnt"] or 0)
-
-        active_ids: set[int] = {
-            int(r[0])
-            for r in self._conn.execute(
-                f"SELECT DISTINCT j.chat_id FROM journal j LEFT JOIN journal v ON v.id = j.voided_by_id WHERE {where_sql}",
-                params,
-            ).fetchall()
-        }
+        active_cnt = int(main_row["active_c"] or 0)
 
         cross_void_net = 0
         if since_utc is not None:
@@ -955,7 +949,7 @@ class LedgerRepository:
             v_where = " AND ".join(v_conds)
             v_row = self._conn.execute(
                 f"""
-                SELECT safe_sum(v.delta_tenths) AS vnet
+                SELECT safe_sum(v.delta_tenths) AS vnet, COUNT(*) AS vcnt
                 FROM journal v
                 JOIN journal ref ON ref.id = v.ref_entry_id
                 WHERE {v_where}
@@ -963,13 +957,22 @@ class LedgerRepository:
                 v_params,
             ).fetchone()
             cross_void_net = int(v_row["vnet"] or 0)
-            for r in self._conn.execute(
-                f"SELECT DISTINCT v.chat_id FROM journal v JOIN journal ref ON ref.id = v.ref_entry_id WHERE {v_where}",
-                v_params,
-            ).fetchall():
-                active_ids.add(int(r[0]))
+            # 仅在确实存在跨期冲正时合并去重活跃客户数，常规路径避免二次全表扫描
+            if int(v_row["vcnt"] or 0) > 0:
+                active_cnt = int(
+                    self._conn.execute(
+                        f"""
+                        SELECT COUNT(*) FROM (
+                            SELECT j.chat_id FROM journal j LEFT JOIN journal v ON v.id = j.voided_by_id WHERE {where_sql}
+                            UNION
+                            SELECT v.chat_id FROM journal v JOIN journal ref ON ref.id = v.ref_entry_id WHERE {v_where}
+                        )
+                        """,
+                        [*params, *v_params],
+                    ).fetchone()[0]
+                )
 
-        return (tin, tout, cross_void_net, tx_cnt, len(active_ids))
+        return (tin, tout, cross_void_net, tx_cnt, active_cnt)
 
     def get_dashboard(self, owner_id: int, tz_offset_hours: int = 8) -> DashboardStats:
         today_utc = period_start_utc("today", tz_offset_hours)
@@ -1264,10 +1267,6 @@ class LedgerRepository:
                     "INSERT INTO audit_log(owner_id, action, target_chat_id, detail, created_at) VALUES (?, 'receipt_failed', ?, ?, ?)",
                     (owner_id, chat_id, f"receipt_id={receipt_id} journal_id={jid}: {error_text[:200]}", now),
                 )
-
-    def mark_receipt_dead(self, receipt_id: int, owner_id: int, error_text: str) -> None:
-        """兼容旧接口名，内部保留失败状态而非物理删除。"""
-        self.mark_receipt_failed(receipt_id, owner_id, error_text)
 
     def switch_receipt_link(self, receipt_id: int, link_id: str) -> None:
         now = utc_now_iso()

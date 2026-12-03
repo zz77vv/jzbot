@@ -85,9 +85,10 @@ def create_business_router(
         can_reply = rights is None or getattr(rights, "can_reply", True) is not False
         enabled = bool(event.is_enabled) and can_reply
         repo.upsert_link(event.id, event.user.id, enabled)
-        shared_links.set_link(event.id, event.user.id, enabled)
+        # 先通知外部失效旧缓存，再写入本次最新连接状态，避免共享缓存刚写入即被清空
         if on_link_change is not None:
             on_link_change(event.user.id)
+        shared_links.set_link(event.id, event.user.id, enabled)
         logger.info(
             "Business link %s updated for owner %s (enabled=%s, can_reply=%s)",
             mask_secret(event.id),
